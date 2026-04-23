@@ -53,3 +53,4 @@ Do not call a surrogate "improved" only because global Spearman improved. Tail r
 - Keep changes scoped to the current research step.
 - Use ASCII for new project files unless a file already requires another encoding.
 - When adding scripts, make them resumable or idempotent if they touch long-running Abaqus/training outputs.
+- For code writing, review, and refactoring, apply the `karpathy-guidelines` skill: surface assumptions, keep changes surgical and simple, and define verifiable success criteria.
