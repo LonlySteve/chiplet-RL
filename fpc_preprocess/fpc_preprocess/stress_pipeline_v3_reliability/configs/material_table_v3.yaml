@@ -1,0 +1,137 @@
+schema_version: flexchip_material_table_v3
+created_at: 2026-04-16
+units:
+  modulus: MPa
+  thickness: mm
+  density: not_used
+  stress: MPa
+
+material_policy:
+  default_behavior: linear_elastic
+  nonlinear_behavior: deferred_until_v3_spotcheck
+  source_confidence_rule:
+    high: measured or supplier datasheet for this stackup
+    medium: common engineering value for same material family
+    low: placeholder used only for smoke or sensitivity study
+
+materials:
+  PI_CORE:
+    role: flexible substrate core
+    abaqus_name: MAT_PI_CORE
+    E_MPa: 2500.0
+    nu: 0.34
+    nominal_thickness_mm: 0.045
+    source: engineering_estimate
+    confidence: medium
+    notes: Current built-in layered profile scales this from base_substrate_thickness_mm and E_sub_scale.
+  CU_EQ:
+    role: equivalent copper trace layer
+    abaqus_name: MAT_CU_EQ
+    E_MPa: 18000.0
+    nu: 0.34
+    nominal_thickness_mm: 0.010
+    source: engineering_estimate_reduced_from_bulk_copper
+    confidence: low
+    notes: Reduced equivalent modulus represents sparse patterned copper, not full bulk copper coverage.
+  ADH_EQ:
+    role: adhesive or compliant interface layer
+    abaqus_name: MAT_ADH_EQ
+    E_MPa: 1400.0
+    nu: 0.38
+    nominal_thickness_mm: 0.045
+    source: engineering_estimate
+    confidence: low
+    notes: Used as compliant part of substrate stack; must be replaced by actual adhesive data when available.
+  PASSIVE_OVERLAY:
+    role: passive component stiffness overlay
+    abaqus_name: MAT_PASSIVE_OVERLAY
+    E_MPa_rule: max(E_sub * 1.4, E_pkg * 0.35)
+    nu: 0.35
+    overlay_thickness_rule: t_sub * 0.6
+    source: stiffness_proxy
+    confidence: low
+  OTHER_OVERLAY:
+    role: antenna, crystal, and miscellaneous component overlay
+    abaqus_name: MAT_OTHER_OVERLAY
+    E_MPa_rule: max(E_sub * 1.8, E_pkg * 0.5)
+    nu: 0.35
+    overlay_thickness_rule: t_sub * 1.5
+    source: stiffness_proxy
+    confidence: low
+  CONNECTOR_OVERLAY:
+    role: connector and test-pad region stiffness overlay
+    abaqus_name: MAT_CONNECTOR_OVERLAY
+    E_MPa_rule: max(E_sub * 2.5, E_pkg * 0.75)
+    nu: 0.35
+    overlay_thickness_rule: t_sub * 3.0
+    source: stiffness_proxy
+    confidence: low
+    audit_priority: high
+  IC_OVERLAY:
+    role: chip island stiffness overlay
+    abaqus_name: MAT_IC_OVERLAY
+    E_MPa_rule: max(E_sub * 4.0, E_pkg)
+    nu: 0.35
+    overlay_thickness_rule: t_sub * 4.5
+    source: stiffness_proxy
+    confidence: low
+    audit_priority: high
+
+layered_shell_stack_v3_smoke:
+  substrate_stack:
+    - name: PI_CORE_LAYER
+      material: PI_CORE
+      thickness_fraction_of_t_sub: 0.45
+      integration_points: 3
+      angle_deg: 0.0
+    - name: CU_EQ_LAYER
+      material: CU_EQ
+      thickness_fraction_of_t_sub: 0.10
+      integration_points: 3
+      angle_deg: 0.0
+    - name: ADH_EQ_LAYER
+      material: ADH_EQ
+      thickness_fraction_of_t_sub: 0.45
+      integration_points: 3
+      angle_deg: 0.0
+  overlays:
+    passive:
+      material: PASSIVE_OVERLAY
+      thickness_fraction_of_t_sub: 0.6
+      integration_points: 3
+    other:
+      material: OTHER_OVERLAY
+      thickness_fraction_of_t_sub: 1.5
+      integration_points: 3
+    connector:
+      material: CONNECTOR_OVERLAY
+      thickness_fraction_of_t_sub: 3.0
+      integration_points: 5
+    ic:
+      material: IC_OVERLAY
+      thickness_fraction_of_t_sub: 4.5
+      integration_points: 5
+
+load_scaling_hooks:
+  t_sub_scale:
+    applies_to: substrate and overlay thickness rules through t_sub
+    nominal: 1.0
+  E_sub_scale:
+    applies_to:
+      - PI_CORE
+      - CU_EQ lower bound rule
+    nominal: 1.0
+  E_pkg_scale:
+    applies_to:
+      - PASSIVE_OVERLAY
+      - OTHER_OVERLAY
+      - CONNECTOR_OVERLAY
+      - IC_OVERLAY
+    nominal: 1.0
+
+upgrade_requirements_before_publication:
+  - Replace low-confidence stiffness proxies with measured, datasheet, or calibrated values.
+  - Add local solid spot-check for at least IC edge and connector edge hotspots.
+  - Record whether stress values are top, bottom, section point max, or integration-point envelope.
+  - Validate whether LE or E is the preferred strain field under nlgeom.
+

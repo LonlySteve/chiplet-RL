@@ -1,0 +1,7 @@
+load_id,load_family,k_x_1_per_mm,k_y_1_per_mm,twist_1_per_mm,bc_type,t_sub_scale,E_sub_scale,E_pkg_scale,load_scale,nlgeom,load_group,notes
+v3_typ_x_001,bending,0.0800,0.0000,0.0000,two_edge_clamped,1.000,1.000,1.000,1.000,YES,typical,Nominal x-direction pure bending anchor for mesh convergence.
+v3_typ_y_001,bending,0.0000,0.0800,0.0000,two_edge_clamped,1.000,1.000,1.000,1.000,YES,typical,Nominal y-direction pure bending anchor for orientation sensitivity.
+v3_typ_biax_001,bending,0.1000,0.0200,0.0000,two_edge_clamped,1.000,1.000,1.000,1.000,YES,typical,Weak biaxial bending case to expose component-interaction hotspots.
+v3_ext_one_edge_001,bending,0.1400,0.0300,0.0000,one_edge_clamped,0.950,1.000,1.100,1.000,YES,extreme,One-edge clamped adverse bending with slightly thinner substrate and stiffer packages.
+v3_ext_connector_001,bending,0.1600,-0.0200,0.0000,one_edge_clamped,0.920,1.000,1.150,1.000,YES,extreme,High-curvature mixed-sign adverse case intended to stress connector and IC edge rings.
+v3_per_corner_001,bending,0.0700,0.0150,0.0000,four_corner_support,1.030,1.050,0.950,1.000,YES,perturb,Lower-curvature four-corner support material perturbation for robustness checking.

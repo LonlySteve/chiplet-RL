@@ -1,0 +1,220 @@
+schema_version: flexchip_simulation_assumptions_v3
+created_at: 2026-04-16
+scope:
+  project: FlexChip
+  phase: Phase 4
+  purpose: Abaqus label reliability before surrogate v3 and RL reward
+  status: smoke_mesh_convergence
+  thermal_coupling: disabled
+  primary_physics: mechanical_bending
+
+units:
+  length: mm
+  force: N
+  stress: MPa
+  modulus: MPa
+  thickness: mm
+  curvature: 1/mm
+  strain: dimensionless
+
+modeling_policy:
+  current_builder_mode: built_in_layered_shell
+  element_family: S4R
+  section_type: composite_shell_section
+  solver_step: static_general
+  geometry_nonlinearity: enabled
+  material_nonlinearity: disabled_for_v3_smoke
+  contact: disabled_for_v3_smoke
+  temperature_field: disabled_for_v3_smoke
+  rationale:
+    - Use layered shell as the batch workhorse before expensive local-solid checks.
+    - Keep material linear elastic until geometry, region sets, mesh convergence, and labels are audited.
+    - Treat IC and connector as stiffness overlays, not detailed 3D packages, in this smoke stage.
+
+board_model:
+  board_id: wandai_hw_v2p4
+  layout_schema: layout_v1
+  nominal_grid_size: 40
+  component_classes:
+    passive:
+      abaqus_element_set: E_PASSIVE
+      role: low-to-mid stiffness component overlay
+    other:
+      abaqus_element_set: E_OTHER
+      role: antenna/crystal/misc overlay
+    connector:
+      abaqus_element_set: E_CONNECTOR
+      role: connector/test-pad stiffness overlay and regional risk target
+    ic:
+      abaqus_element_set: E_IC
+      role: high-stiffness chip island and regional risk target
+
+region_sets:
+  global:
+    element_set: E_ALL
+    metrics:
+      - sigma_vm_max
+      - sigma_vm_p95
+      - strain_max_principal_abs
+      - strain_max_principal_p95
+  interface:
+    element_sets:
+      - E_INTERFACE_RING
+      - E_IC_EDGE_RING
+      - E_CONNECTOR_EDGE_RING
+    metrics:
+      - sigma_interface_max
+      - sigma_interface_p95
+    note: Ring sets are centroid-based approximations around component boundaries.
+  ic:
+    element_sets:
+      - E_IC
+      - E_IC_REGION
+    metrics:
+      - sigma_ic_region_max
+      - strain_ic_region_max
+  connector:
+    element_sets:
+      - E_CONNECTOR
+      - E_CONNECTOR_REGION
+    metrics:
+      - sigma_connector_region_max
+      - strain_connector_region_max
+
+mesh_convergence_smoke:
+  layout_count: 5
+  load_count: 6
+  mesh_levels:
+    - mesh_version: v3_mesh40
+      mesh_size_mm: 4.0
+      intent: coarse trend anchor
+    - mesh_version: v3_mesh20
+      mesh_size_mm: 2.0
+      intent: selected practical batch candidate
+    - mesh_version: v3_mesh15
+      mesh_size_mm: 1.5
+      intent: refined spot-check/reference mesh
+  batch_policy:
+    decision_date: 2026-04-16
+    selected_batch_mesh_version: v3_mesh20
+    selected_batch_mesh_size_mm: 2.0
+    reference_mesh_version: v3_mesh15
+    reference_mesh_size_mm: 1.5
+    decision_artifact: analysis/ranking_stability/ranking_metric_stability_v3.md
+    rationale:
+      - mesh20 passed the 30-job smoke with 100% solver/postprocess success and 100% strain/region metric coverage.
+      - mesh15 passed the 30-job smoke with 100% solver/postprocess success and is retained as the refined reference rather than the default batch mesh.
+      - mesh20 runtime is materially lower than mesh15 while preserving stable ordering for the selected region-stress composite in the smoke set.
+    spotcheck_policy:
+      mesh15_role: refined reference for audit, not the default production label mesh
+      selection_rule:
+        - Stratify mesh20 batch candidates by the primary ranking score into low, middle, and high risk bins.
+        - Always include the highest-risk and lowest-risk layouts from mesh20.
+        - Add cases where surrogate prediction and mesh20 ranking disagree.
+        - Revisit the batch mesh if mesh15 spot-check pairwise agreement falls below 80% on the primary ranking score.
+  ranking_metric_policy:
+    primary_score:
+      name: region_stress_rank_combo
+      aggregation: per-load layout percentile followed by mean across load cases
+      direction: higher_is_higher_risk
+      weights:
+        sigma_interface_max_mpa: 0.40
+        sigma_ic_region_max_mpa: 0.30
+        sigma_connector_region_max_mpa: 0.30
+      smoke_audit_result:
+        mesh20_vs_mesh15_spearman: 1.0
+        mesh20_vs_mesh15_pairwise_agreement: 1.0
+        low2_overlap: 1.0
+        high2_overlap: 1.0
+    single_metric_fallback:
+      name: sigma_interface_max_mpa
+      aggregation: p95 across load cases
+      smoke_audit_result:
+        mesh20_vs_mesh15_spearman: 0.9
+        mesh20_vs_mesh15_pairwise_agreement: 0.9
+    avoid_as_primary_ranking:
+      - sigma_vm_p95_mpa mean across loads, because the smoke ranking against mesh15 was weak.
+      - sigma_vm_max_mpa and strain_max_principal_abs, because global max values are hotspot diagnostics.
+      - high_stress_area_ratio and high_strain_area_ratio, because this smoke produced too little layout-order signal.
+  total_jobs: 90
+  builder_mode: built_in_layered_shell
+  material_version: 02_layered
+  base_substrate_thickness_mm: 0.10
+  bend_scale: 0.02
+  step_controls:
+    step_initial_inc: 0.05
+    step_total_time: 1.0
+    step_min_inc: 1.0e-06
+    step_max_inc: 0.05
+    step_stabilize_dissipation: 2.0e-04
+  postprocess:
+    strain_field_candidates:
+      - LE
+      - E
+    vm_threshold_ratio: 0.8
+    strain_threshold_ratio: 0.8
+
+load_space_v3_smoke:
+  design_rule:
+    - Include x bending, y bending, biaxial bending, one-edge adverse bending, connector-side adverse bending, and material perturbation.
+    - Store load as parameter vector, not only as load_id.
+  fields:
+    - load_id
+    - load_family
+    - k_x_1_per_mm
+    - k_y_1_per_mm
+    - twist_1_per_mm
+    - bc_type
+    - load_group
+    - t_sub_scale
+    - E_sub_scale
+    - E_pkg_scale
+    - load_scale
+    - nlgeom
+
+v3a_expansion:
+  status: prepared_not_launched
+  prepared_at: 2026-04-16
+  target_layout_count: 150
+  load_count: 6
+  mesh20_batch_job_count: 900
+  layout_source_mix:
+    random: 99
+    rl_2m: 50
+    rl_checkpoint: 1
+  inputs:
+    layouts: inputs/layouts/layouts_v3a_mix150.jsonl
+    layout_selection_manifest: inputs/layouts/layout_selection_v3a.json
+    load_cases: inputs/load_cases/load_cases_v3_smoke6.csv
+    mesh20_job_manifest: inputs/job_manifest/jobs_v3a_mesh20.csv
+  runners:
+    mesh20_batch: scripts/run_v3a_mesh20_batch.ps1
+    mesh15_spotcheck: scripts/run_v3a_mesh15_spotcheck.ps1
+  expected_outputs:
+    mesh20_responses: aggregated/v3a_mesh20/responses.csv
+    mesh20_scores: aggregated/v3a_mesh20/scores/layout_region_score_v3.csv
+    mesh15_spotcheck_responses: aggregated/v3a_mesh15_spotcheck/responses.csv
+    mesh15_spotcheck_scores: aggregated/v3a_mesh15_spotcheck/scores/layout_region_score_v3.csv
+  mesh15_spotcheck_default:
+    layout_count: 18
+    job_count: 108
+    selection_basis: mesh20 region_stress_rank_combo_mean low/mid/high stratification
+  launch_notes:
+    - Run mesh20 batch first; the runner prepares manifests, performs a one-job license preflight, aggregates responses, and materializes v3 ranking scores.
+    - Run mesh15 spot-check only after mesh20 scores exist.
+    - All runners use --resume through run_abaqus_batch.py, so interrupted batches can be resumed.
+
+acceptance_gates:
+  job_success_rate_min: 0.95
+  odb_postprocess_success_rate_min: 0.95
+  region_set_nonempty_rate_min: 0.99
+  strain_field_required: true
+  mesh_ranking_flip_policy: flag_for_review
+  p95_preferred_over_max: true
+  max_metrics_usage: audit_and_hotspot_only
+
+known_limitations:
+  - Material values in this smoke are engineering estimates unless marked measured.
+  - The current built-in builder does not consume this YAML directly; this file versions the modeling assumptions used by the CLI parameters and hardcoded layered profile.
+  - Component overlays are shell-section approximations, not detailed package geometry.
+  - Interface rings are geometric proxies and require local-solid validation before final publication claims.

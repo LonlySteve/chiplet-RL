@@ -1,0 +1,89 @@
+# Local assistant / cache
+.claude/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+
+# Logs and transient outputs
+*.log
+*.tmp
+*.bak
+
+# Large binary artifacts
+*.zip
+*.pt
+*.pth
+*.npy
+*.npz
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.xlsx
+*.pdf
+
+# Abaqus / solver artifacts
+*.odb
+*.lck
+*.msg
+*.sta
+*.dat
+*.com
+*.prt
+*.sim
+*.inp
+*.cae
+*.jnl
+*.rpy
+*.rpy.*
+
+# External or raw-design data
+hwrul/
+wandai_data/
+rl_smoke_*/
+circuit_training-main 2/
+fpc_preprocess/__MACOSX/
+
+# Heavy training outputs
+fpc_preprocess/fpc_preprocess/fpc_rl_logs/
+fpc_preprocess/fpc_preprocess/fpc_rl_models/
+
+# Generated datasets / results inside the reliability pipeline
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/aggregated/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/analysis/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/bundles/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/logs/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/models/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/runs/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/routability_dataset*/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/surrogate_dataset*/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/inputs/job_manifest/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/inputs/layouts/
+
+# Legacy stress pipeline outputs: ignore whole trees by default.
+fpc_preprocess/fpc_preprocess/stress_pipeline*/
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/
+fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/**
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/scripts/
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/scripts/**
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/configs/
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/configs/**
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/inputs/
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/inputs/load_cases/
+!fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/inputs/load_cases/**
+
+# Large local datasets / generated files in code root
+fpc_preprocess/fpc_preprocess/placements_dataset.json
+fpc_preprocess/fpc_preprocess/pyg_dataset.pt
+fpc_preprocess/fpc_preprocess/pretrain_data.npz
+fpc_preprocess/fpc_preprocess/train_output.log
+fpc_preprocess/fpc_preprocess/eval_summary_410k.json
+fpc_preprocess/fpc_preprocess/_postprocess_devcheck/
+fpc_preprocess/fpc_preprocess/_layered_shell_devcheck/

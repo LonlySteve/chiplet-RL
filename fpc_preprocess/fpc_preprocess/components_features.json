@@ -1,0 +1,786 @@
+{
+  "ANT1": {
+    "length_mm": 10.0,
+    "width_mm": 5.0,
+    "height_mm": 0.5,
+    "footprint": "MyPkgLib:ANT-MIFA_2.4G - duplicate",
+    "value": "ANT"
+  },
+  "C1": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C4": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C7": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C9": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C11": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C15": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C20": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C22": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C23": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C24": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C25": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C37": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C38": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C40": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C41": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C45": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C46": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100nF"
+  },
+  "C2": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "C5": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "C8": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "C28": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "C3": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "C0402",
+    "value": "22uF"
+  },
+  "C6": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "C0402",
+    "value": "22uF"
+  },
+  "C10": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "33nF"
+  },
+  "C29": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "33nF"
+  },
+  "C12": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1.8nF"
+  },
+  "C13": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "100pF"
+  },
+  "C14": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "C0402",
+    "value": "10uF"
+  },
+  "C18": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "C0402",
+    "value": "10uF"
+  },
+  "C26": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "C0402",
+    "value": "10uF"
+  },
+  "C16": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "10nF"
+  },
+  "C19": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "10nF"
+  },
+  "C17": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C27": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C30": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C31": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C32": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C33": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "1uF"
+  },
+  "C21": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "2.2uF"
+  },
+  "C34": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201_1",
+    "value": "4.7uF"
+  },
+  "C35": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201_1",
+    "value": "100nF"
+  },
+  "C36": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "2.2uF"
+  },
+  "C48": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "2.2uF"
+  },
+  "C39": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "12pF"
+  },
+  "C42": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "12pF"
+  },
+  "C43": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "3pF"
+  },
+  "C44": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "3pF"
+  },
+  "C47": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "C49": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "C0201",
+    "value": "4.7uF"
+  },
+  "CT1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "pad-2.00mm-2pin",
+    "value": ""
+  },
+  "CT2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "pad-2.00mm-2pin",
+    "value": ""
+  },
+  "CT4": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "pad-2.00mm-2pin",
+    "value": ""
+  },
+  "CT3": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "SW_1*4P-0.5mm",
+    "value": ""
+  },
+  "D1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "GR-绿光",
+    "value": "LED2"
+  },
+  "D2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-红外/红光2.0",
+    "value": "LED1"
+  },
+  "D5": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-红外/红光2.0",
+    "value": "LED1"
+  },
+  "D3": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "GR-绿光",
+    "value": "LED2"
+  },
+  "D4": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "GR-绿光1",
+    "value": "LED2"
+  },
+  "D6": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-红外/红光2.0",
+    "value": "LED1"
+  },
+  "D7": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-红外/红光2.0",
+    "value": "LED1"
+  },
+  "D8": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "PD-2.0",
+    "value": "COP3103MGR"
+  },
+  "D9": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "PD-2.0",
+    "value": "COP3103MGR"
+  },
+  "F1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "F0402",
+    "value": ""
+  },
+  "LED1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-SMD_L0.7-W0.4-RD_RED",
+    "value": ""
+  },
+  "LED2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "LED-SMD_L0.7-W0.4-RD_GREEN-1",
+    "value": ""
+  },
+  "M1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "MARK",
+    "value": ""
+  },
+  "M2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "MARK",
+    "value": ""
+  },
+  "R1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.5,
+    "footprint": "R0402",
+    "value": ""
+  },
+  "R2": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "10kΩ"
+  },
+  "R3": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "10kΩ"
+  },
+  "R4": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "4.7kΩ"
+  },
+  "R5": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "4.7kΩ"
+  },
+  "R14": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "4.7kΩ"
+  },
+  "R18": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "4.7kΩ"
+  },
+  "R6": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "14kΩ"
+  },
+  "R7": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "1.5kΩ"
+  },
+  "R8": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "1.5kΩ"
+  },
+  "R9": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "R0402",
+    "value": "470Ω"
+  },
+  "R10": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "R0402",
+    "value": "0Ω"
+  },
+  "R11": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.35,
+    "footprint": "R0402",
+    "value": "0Ω"
+  },
+  "R12": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "20kΩ"
+  },
+  "R13": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "20kΩ"
+  },
+  "R15": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201_2",
+    "value": "100kΩ"
+  },
+  "R21": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201_2",
+    "value": "100kΩ"
+  },
+  "R16": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "22Ω"
+  },
+  "R20": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "22Ω"
+  },
+  "R22": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "22Ω"
+  },
+  "R17": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "0Ω"
+  },
+  "R23": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "0Ω"
+  },
+  "R19": {
+    "length_mm": 0.6,
+    "width_mm": 0.3,
+    "height_mm": 0.25,
+    "footprint": "R0201",
+    "value": "1MΩ"
+  },
+  "RX1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TM1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP3": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP4": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP5": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP6": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP7": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TP8": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "TX1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "Test-Point-0.5mm",
+    "value": ""
+  },
+  "U1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "QFN-32_P1(NEW)",
+    "value": ""
+  },
+  "U2": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "CV8083_裸片_new",
+    "value": ""
+  },
+  "U3": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "CSM4056-裸片",
+    "value": ""
+  },
+  "U4": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "DFN-4_L1.0-W1.0-P0.65-BL-EP",
+    "value": ""
+  },
+  "U5": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "DFN-4_L1.0-W1.0-P0.65-BL-EP",
+    "value": ""
+  },
+  "U6": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "WLCSP-6_L1.2-W0.8-P0.40-TL",
+    "value": ""
+  },
+  "U7": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "PHY6222(HW)",
+    "value": ""
+  },
+  "U8": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "GT25Q40(NEW）",
+    "value": ""
+  },
+  "U9": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "GT25Q40(NEW）",
+    "value": ""
+  },
+  "X1": {
+    "length_mm": 1.0,
+    "width_mm": 0.5,
+    "height_mm": 0.3,
+    "footprint": "CRYSTAL-SMD_4P-L2.0-W1.6-BL",
+    "value": "16MHz"
+  }
+}
