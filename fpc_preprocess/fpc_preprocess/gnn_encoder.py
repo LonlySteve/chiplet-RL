@@ -11,7 +11,15 @@ Architecture:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import GATConv, global_max_pool, global_mean_pool, BatchNorm
+from torch_geometric.nn import (
+    GATConv,
+    HeteroConv,
+    SAGEConv,
+    Linear as PygLinear,
+    global_max_pool,
+    global_mean_pool,
+    BatchNorm,
+)
 
 
 class GNNEncoder(nn.Module):
@@ -159,6 +167,115 @@ class RouteAwareGNNEncoder(nn.Module):
         batch: torch.Tensor = None,
     ) -> torch.Tensor:
         return self.encode(x, edge_index, batch)
+
+
+class PhysicalHeteroGNNEncoder(nn.Module):
+    """Component-pad-net-region hetero encoder for routing-physics priors."""
+
+    NODE_TYPES = ("component", "pad", "net", "region", "keepout")
+    EDGE_TYPES = (
+        ("component", "has_pad", "pad"),
+        ("pad", "rev_has_pad", "component"),
+        ("pad", "belongs_to", "net"),
+        ("net", "rev_belongs_to", "pad"),
+        ("pad", "located_in", "region"),
+        ("region", "rev_located_in", "pad"),
+        ("component", "occupies", "region"),
+        ("region", "rev_occupies", "component"),
+        ("net", "projects_to", "region"),
+        ("region", "rev_projects_to", "net"),
+        ("region", "adjacent", "region"),
+        ("keepout", "blocks", "region"),
+        ("region", "rev_blocks", "keepout"),
+    )
+
+    def __init__(
+        self,
+        hidden_dim: int = 64,
+        num_layers: int = 2,
+        dropout: float = 0.15,
+        pool_node_types: tuple[str, ...] = ("component", "pad", "net", "region", "keepout"),
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.dropout = float(dropout)
+        self.pool_node_types = tuple(pool_node_types)
+        self.embedding_dim = int(hidden_dim) * 2 * len(self.pool_node_types)
+
+        self.proj = nn.ModuleDict({
+            node_type: PygLinear(-1, hidden_dim)
+            for node_type in self.NODE_TYPES
+        })
+        self.convs = nn.ModuleList()
+        for _ in range(max(int(num_layers), 1)):
+            self.convs.append(
+                HeteroConv(
+                    {
+                        edge_type: SAGEConv((-1, -1), hidden_dim)
+                        for edge_type in self.EDGE_TYPES
+                    },
+                    aggr="sum",
+                )
+            )
+
+    def _pool_type(self, x: torch.Tensor, batch: torch.Tensor | None) -> torch.Tensor:
+        if x.numel() == 0:
+            return x.new_zeros((1, self.hidden_dim * 2))
+        if batch is None:
+            batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
+        return torch.cat([global_mean_pool(x, batch), global_max_pool(x, batch)], dim=1)
+
+    def encode(self, data) -> torch.Tensor:
+        x_dict = {}
+        for node_type in self.NODE_TYPES:
+            if node_type not in data.node_types:
+                continue
+            x = data[node_type].x.float()
+            x_dict[node_type] = F.relu(self.proj[node_type](x))
+
+        edge_index_dict = {
+            edge_type: edge_index
+            for edge_type, edge_index in data.edge_index_dict.items()
+            if edge_type in self.EDGE_TYPES and edge_index.numel() > 0
+        }
+        for conv in self.convs:
+            if not edge_index_dict:
+                break
+            updates = conv(x_dict, edge_index_dict)
+            next_x = dict(x_dict)
+            for node_type, x in updates.items():
+                x = F.relu(x)
+                x = F.dropout(x, p=self.dropout, training=self.training)
+                next_x[node_type] = x
+            x_dict = next_x
+
+        pooled = []
+        batch_size = None
+        for node_type in self.pool_node_types:
+            if node_type not in x_dict:
+                continue
+            batch = getattr(data[node_type], "batch", None)
+            pooled_part = self._pool_type(x_dict[node_type], batch)
+            if batch_size is None:
+                batch_size = pooled_part.shape[0]
+            pooled.append(pooled_part)
+        if not pooled:
+            raise ValueError("PhysicalHeteroGNNEncoder received no known node types.")
+
+        if batch_size is None:
+            batch_size = pooled[0].shape[0]
+        normalized = []
+        for part in pooled:
+            if part.shape[0] == batch_size:
+                normalized.append(part)
+            elif part.shape[0] == 1:
+                normalized.append(part.expand(batch_size, -1))
+            else:
+                raise ValueError("Inconsistent hetero batch sizes across node types.")
+        return torch.cat(normalized, dim=1)
+
+    def forward(self, data) -> torch.Tensor:
+        return self.encode(data)
 
 
 class GNNEncoderWrapper(nn.Module):

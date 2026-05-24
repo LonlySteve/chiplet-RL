@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
+from design_rule_graph import component_footprint_bbox, compute_pin_aware_hpwl, load_design_rule_graph
 from stress_pipeline_common import detect_component_type, read_json
 from stress_surrogate_preprocess import infer_board_spans_mm, infer_component_bounds_mm, parse_float, parse_grid_size
 
@@ -20,18 +21,31 @@ PIPELINE_ANALYSIS_ROOT = SCRIPT_DIR / "stress_pipeline_v3_reliability" / "analys
 HW_RULE_SUMMARY_PATH = PIPELINE_ANALYSIS_ROOT / "hw_v24_routing_rules" / "HW_V2.4_summary.json"
 HW_GEOMETRY_SUMMARY_PATH = PIPELINE_ANALYSIS_ROOT / "hw_v24_pcb_geometry" / "HW_V2.4_geometry_summary.json"
 
-ROUTE_SCORE_WEIGHTS = {
+ROUTE_SCORE_WEIGHTS_V2 = {
     "overflow_sum_percentile": 0.35,
     "overflow_p95_percentile": 0.25,
     "overflow_max_percentile": 0.20,
     "escape_penalty_percentile": 0.20,
 }
 
+ROUTE_SCORE_WEIGHTS_V3 = {
+    "congestion_overflow_percentile": 0.45,
+    "capacity_deficit_percentile": 0.15,
+    "escape_penalty_percentile": 0.25,
+    "bad_tail_score_percentile": 0.15,
+}
+
+ROUTE_SCORE_WEIGHTS = ROUTE_SCORE_WEIGHTS_V3
+
 ROUTE_RAW_METRIC_FIELDS = [
     "overflow_sum",
     "overflow_p95",
+    "overflow_p99",
     "overflow_max",
+    "congestion_overflow",
+    "capacity_deficit",
     "escape_penalty",
+    "bad_tail_score",
 ]
 
 
@@ -102,6 +116,14 @@ def _lookup_component_geometry(component: dict, component_catalog: dict) -> dict
 def _component_route_meta(component: dict, component_catalog: dict) -> dict:
     geometry = _lookup_component_geometry(component, component_catalog)
     rules = load_rule_summary()
+    refdes = str(component.get("refdes", "") or "")
+    footprint = {}
+    try:
+        graph = load_cached_design_rule_graph()
+        if refdes in graph.components:
+            footprint = component_footprint_bbox(graph, refdes, include_clearance=True)
+    except Exception:
+        footprint = {}
 
     clearance_gap_mil = _rule_mil_min(rules.get("clearance_rules", []), "gap", "generic_clearance", fallback=3.1)
     component_gap_mil = _rule_mil_min(rules.get("component_clearance", []), "gap", "vertical_gap", fallback=clearance_gap_mil)
@@ -118,11 +140,11 @@ def _component_route_meta(component: dict, component_catalog: dict) -> dict:
     pad_h_mm = parse_float(geometry.get("pad_bbox_h_mm"), 0.0)
     keepout_w_mm = parse_float(geometry.get("keepout_bbox_w_mm"), 0.0)
     keepout_h_mm = parse_float(geometry.get("keepout_bbox_h_mm"), 0.0)
-    intrinsic_w_mm = max(base_w_mm, body_w_mm, copper_w_mm, pad_w_mm)
-    intrinsic_h_mm = max(base_h_mm, body_h_mm, copper_h_mm, pad_h_mm)
+    intrinsic_w_mm = float(footprint.get("physical_w_mm") or max(base_w_mm, body_w_mm, copper_w_mm, pad_w_mm))
+    intrinsic_h_mm = float(footprint.get("physical_h_mm") or max(base_h_mm, body_h_mm, copper_h_mm, pad_h_mm))
     clearance_mm = 0.0254 * max(clearance_gap_mil, component_gap_mil)
-    route_w_mm = max(intrinsic_w_mm + 2.0 * clearance_mm, keepout_w_mm)
-    route_h_mm = max(intrinsic_h_mm + 2.0 * clearance_mm, keepout_h_mm)
+    route_w_mm = float(footprint.get("footprint_w_mm") or max(intrinsic_w_mm + 2.0 * clearance_mm, keepout_w_mm))
+    route_h_mm = float(footprint.get("footprint_h_mm") or max(intrinsic_h_mm + 2.0 * clearance_mm, keepout_h_mm))
     escape_w_mm = max(route_w_mm, pad_w_mm + 2.0 * clearance_mm)
     escape_h_mm = max(route_h_mm, pad_h_mm + 2.0 * clearance_mm)
 
@@ -162,32 +184,23 @@ def _component_route_meta(component: dict, component_catalog: dict) -> dict:
 
 
 def _majority_resize(mask: np.ndarray, out_size: int) -> np.ndarray:
-    """Resize a binary mask with block-majority when possible, otherwise nearest."""
+    """Resize a binary mask with majority blocks over the full source area."""
     if mask.shape == (out_size, out_size):
         return (mask > 0.5).astype(np.float32)
 
     src_h, src_w = mask.shape
-    if src_h % out_size == 0 and src_w % out_size == 0:
-        block_h = src_h // out_size
-        block_w = src_w // out_size
-        out = np.zeros((out_size, out_size), dtype=np.float32)
-        for r in range(out_size):
-            for c in range(out_size):
-                block = mask[r * block_h:(r + 1) * block_h, c * block_w:(c + 1) * block_w]
-                out[r, c] = 1.0 if block.mean() > 0.5 else 0.0
-        return out
-
-    y_idx = np.clip(
-        np.round((np.arange(out_size) + 0.5) * src_h / out_size - 0.5).astype(np.int32),
-        0,
-        src_h - 1,
-    )
-    x_idx = np.clip(
-        np.round((np.arange(out_size) + 0.5) * src_w / out_size - 0.5).astype(np.int32),
-        0,
-        src_w - 1,
-    )
-    return (mask[np.ix_(y_idx, x_idx)] > 0.5).astype(np.float32)
+    row_edges = np.linspace(0, src_h, out_size + 1)
+    col_edges = np.linspace(0, src_w, out_size + 1)
+    out = np.zeros((out_size, out_size), dtype=np.float32)
+    for r in range(out_size):
+        r0 = int(np.floor(row_edges[r]))
+        r1 = int(np.ceil(row_edges[r + 1]))
+        for c in range(out_size):
+            c0 = int(np.floor(col_edges[c]))
+            c1 = int(np.ceil(col_edges[c + 1]))
+            block = mask[r0:r1, c0:c1]
+            out[r, c] = 1.0 if block.size and block.mean() > 0.5 else 0.0
+    return out
 
 
 @lru_cache(maxsize=8)
@@ -211,6 +224,12 @@ def load_netlist_graph() -> dict:
     """Load the canonical netlist graph."""
     path = SCRIPT_DIR / "netlist_graph.json"
     return read_json(path, default={}) or {}
+
+
+@lru_cache(maxsize=2)
+def load_cached_design_rule_graph():
+    """Load parsed component pads/rules for pin-aware routing proxies."""
+    return load_design_rule_graph(SCRIPT_DIR)
 
 
 @lru_cache(maxsize=8)
@@ -250,6 +269,7 @@ def build_component_net_metadata() -> dict:
 
     edge_index = np.asarray([src, dst], dtype=np.int64)
     max_degree = max(degree_counts.values()) if degree_counts else 1
+
     return {
         "component_names": component_names,
         "component_catalog": comp_catalog,
@@ -387,6 +407,150 @@ def _component_grid_box(
     return row, col, grid_h, grid_w
 
 
+def _layout_mm_per_cell(layout: dict, grid_size: int, board_meta: dict) -> float:
+    mm_per_cell = parse_float(layout.get("mm_per_cell"), 0.0)
+    if mm_per_cell <= 0:
+        scale = parse_float(board_meta.get("scale"), 0.0)
+        if scale > 0:
+            mm_per_cell = 1.0 / scale * (200.0 / grid_size)
+    if mm_per_cell <= 0:
+        board_span_x_mm, board_span_y_mm = infer_board_spans_mm(layout)
+        mm_per_cell = max(board_span_x_mm, board_span_y_mm, 1.0) / max(float(grid_size), 1.0)
+    return float(mm_per_cell)
+
+
+def _component_center_mm(component: dict) -> tuple[float, float]:
+    x_mm, y_mm, w_mm, h_mm = infer_component_bounds_mm(component)
+    center_x_mm = parse_float(component.get("center_x_mm"), x_mm + w_mm / 2.0)
+    center_y_mm = parse_float(component.get("center_y_mm"), y_mm + h_mm / 2.0)
+    return float(center_x_mm), float(center_y_mm)
+
+
+def audit_layout_legality(layout: dict) -> dict:
+    """Audit placement legality using true physical footprints without clamping boxes."""
+    metadata = build_component_net_metadata()
+    component_names: list[str] = metadata["component_names"]
+    grid_h, grid_w = parse_grid_size(layout.get("grid_size"), default=40)
+    grid_size = max(grid_h, grid_w)
+    board_mask, board_meta = load_board_mask_for_grid(grid_size)
+    keepout_mask = build_keepout_mask_for_grid(grid_size)
+    valid_mask = ((board_mask > 0.5) & (keepout_mask <= 0.5)).astype(np.float32)
+    mm_per_cell = _layout_mm_per_cell(layout, grid_size, board_meta)
+    comp_rows = {comp.get("refdes", ""): comp for comp in layout.get("components", [])}
+    graph = load_cached_design_rule_graph()
+
+    occupancy = np.zeros((grid_size, grid_size), dtype=np.int16)
+    placed_component_count = 0
+    missing_component_count = 0
+    oob_count = 0
+    invalid_mask_count = 0
+
+    for name in component_names:
+        component = comp_rows.get(name)
+        if not component:
+            missing_component_count += 1
+            continue
+        placed_component_count += 1
+        center_x_mm, center_y_mm = _component_center_mm(component)
+        footprint = component_footprint_bbox(graph, name, include_clearance=True)
+        fallback_w = parse_float(component.get("placement_footprint_w_mm"), 0.0)
+        fallback_h = parse_float(component.get("placement_footprint_h_mm"), 0.0)
+        _, _, old_w_mm, old_h_mm = infer_component_bounds_mm(component)
+        footprint_w_mm = parse_float(footprint.get("footprint_w_mm"), max(fallback_w, old_w_mm, mm_per_cell))
+        footprint_h_mm = parse_float(footprint.get("footprint_h_mm"), max(fallback_h, old_h_mm, mm_per_cell))
+        footprint_w_mm = max(footprint_w_mm, mm_per_cell)
+        footprint_h_mm = max(footprint_h_mm, mm_per_cell)
+
+        col = int(np.floor((center_x_mm - footprint_w_mm / 2.0) / max(mm_per_cell, 1e-6)))
+        row = int(np.floor((center_y_mm - footprint_h_mm / 2.0) / max(mm_per_cell, 1e-6)))
+        grid_w_cells = max(1, int(np.ceil(footprint_w_mm / max(mm_per_cell, 1e-6))))
+        grid_h_cells = max(1, int(np.ceil(footprint_h_mm / max(mm_per_cell, 1e-6))))
+        row_end = row + grid_h_cells
+        col_end = col + grid_w_cells
+        if row < 0 or col < 0 or row_end > grid_size or col_end > grid_size:
+            oob_count += 1
+            continue
+        block = valid_mask[row:row_end, col:col_end]
+        invalid_mask_count += int(block.size - int((block > 0.5).sum()))
+        occupancy[row:row_end, col:col_end] += 1
+
+    overlap_cells = int(np.maximum(occupancy - 1, 0).sum())
+    legal_flag = int(
+        placed_component_count == len(component_names)
+        and missing_component_count == 0
+        and oob_count == 0
+        and invalid_mask_count == 0
+        and overlap_cells == 0
+    )
+    return {
+        "legal_flag": legal_flag,
+        "overlap_cells": overlap_cells,
+        "oob_count": int(oob_count),
+        "invalid_mask_count": int(invalid_mask_count),
+        "placed_component_count": int(placed_component_count),
+        "missing_component_count": int(missing_component_count),
+        "extra_component_count": int(max(0, len(comp_rows) - len(component_names))),
+    }
+
+
+@lru_cache(maxsize=8)
+def build_keepout_mask_for_grid(grid_size: int) -> np.ndarray:
+    """Approximate global PcbDoc keepouts on the scoring grid."""
+    summary = load_pcb_geometry_summary()
+    outline = (summary.get("board_outline", {}) or {}).get("bbox_mil", {}) or {}
+    x_min = parse_float(outline.get("x_min"), 0.0)
+    x_max = parse_float(outline.get("x_max"), 0.0)
+    y_min = parse_float(outline.get("y_min"), 0.0)
+    y_max = parse_float(outline.get("y_max"), 0.0)
+    if x_max <= x_min or y_max <= y_min:
+        return np.zeros((grid_size, grid_size), dtype=np.float32)
+
+    mask = np.zeros((grid_size, grid_size), dtype=np.float32)
+    for row in summary.get("keepouts_global", []) or []:
+        kx0 = parse_float(row.get("x_min_mil"), x_min)
+        kx1 = parse_float(row.get("x_max_mil"), x_min)
+        ky0 = parse_float(row.get("y_min_mil"), y_min)
+        ky1 = parse_float(row.get("y_max_mil"), y_min)
+        c0 = int(np.floor((min(kx0, kx1) - x_min) / max(x_max - x_min, 1e-6) * grid_size))
+        c1 = int(np.ceil((max(kx0, kx1) - x_min) / max(x_max - x_min, 1e-6) * grid_size))
+        r0 = int(np.floor((min(ky0, ky1) - y_min) / max(y_max - y_min, 1e-6) * grid_size))
+        r1 = int(np.ceil((max(ky0, ky1) - y_min) / max(y_max - y_min, 1e-6) * grid_size))
+        c0 = max(0, min(grid_size, c0))
+        c1 = max(0, min(grid_size, c1))
+        r0 = max(0, min(grid_size, r0))
+        r1 = max(0, min(grid_size, r1))
+        if r0 < r1 and c0 < c1:
+            mask[r0:r1, c0:c1] = 1.0
+    return mask
+
+
+def _add_rect_value(grid: np.ndarray, r0: int, r1: int, c0: int, c1: int, value: float) -> None:
+    h, w = grid.shape
+    r0 = max(0, min(h, int(r0)))
+    r1 = max(0, min(h, int(r1)))
+    c0 = max(0, min(w, int(c0)))
+    c1 = max(0, min(w, int(c1)))
+    if r0 < r1 and c0 < c1:
+        grid[r0:r1, c0:c1] += float(value)
+
+
+def _add_axis_segment(grid: np.ndarray, r0: int, c0: int, r1: int, c1: int, value: float, half_width: int) -> None:
+    """Project Manhattan demand for one horizontal or vertical segment."""
+    if r0 == r1:
+        c_min, c_max = sorted((c0, c1))
+        _add_rect_value(grid, r0 - half_width, r0 + half_width + 1, c_min, c_max + 1, value)
+    elif c0 == c1:
+        r_min, r_max = sorted((r0, r1))
+        _add_rect_value(grid, r_min, r_max + 1, c0 - half_width, c0 + half_width + 1, value)
+    else:
+        _add_axis_segment(grid, r0, c0, r1, c0, value, half_width)
+        _add_axis_segment(grid, r1, c0, r1, c1, value, half_width)
+
+
+def _bounded01(value: float) -> float:
+    return float(np.clip(value, 0.0, 1.0))
+
+
 def _safe_percentile(values: np.ndarray, q: float) -> float:
     """Return a percentile or 0 for empty arrays."""
     if values.size == 0:
@@ -440,29 +604,32 @@ def load_route_reference(reference_csv: str | Path) -> dict[str, np.ndarray]:
 
 def apply_reference_route_score(row: dict, route_reference: dict[str, np.ndarray]) -> dict:
     """Attach fixed-reference percentile fields and route_score in-place."""
-    weights = ROUTE_SCORE_WEIGHTS
-    row["overflow_sum_percentile"] = _reference_percentile(
-        route_reference.get("overflow_sum", np.asarray([], dtype=np.float32)),
-        parse_float(row.get("overflow_sum"), 0.0),
-    )
-    row["overflow_p95_percentile"] = _reference_percentile(
-        route_reference.get("overflow_p95", np.asarray([], dtype=np.float32)),
-        parse_float(row.get("overflow_p95"), 0.0),
-    )
-    row["overflow_max_percentile"] = _reference_percentile(
-        route_reference.get("overflow_max", np.asarray([], dtype=np.float32)),
-        parse_float(row.get("overflow_max"), 0.0),
-    )
-    row["escape_penalty_percentile"] = _reference_percentile(
-        route_reference.get("escape_penalty", np.asarray([], dtype=np.float32)),
-        parse_float(row.get("escape_penalty"), 0.0),
-    )
+    for field in ROUTE_RAW_METRIC_FIELDS:
+        raw_value = parse_float(row.get(field), 0.0)
+        ref_values = route_reference.get(field, np.asarray([], dtype=np.float32))
+        pct = _reference_percentile(ref_values, raw_value)
+        if ref_values.size == 0 and field in {"congestion_overflow", "capacity_deficit", "bad_tail_score"}:
+            pct = _bounded01(raw_value)
+        if ref_values.size == 0 and field == "escape_penalty":
+            pct = _bounded01(parse_float(row.get("escape_score"), 0.0))
+        row[f"{field}_percentile"] = float(pct)
+
+    if "congestion_overflow" in row:
+        route_score = 0.0
+        for field, weight in ROUTE_SCORE_WEIGHTS_V3.items():
+            route_score += weight * float(row.get(field, 0.0))
+        row["route_score"] = float(route_score)
+        row["route_score_version"] = "v3"
+        return row
+
+    weights = ROUTE_SCORE_WEIGHTS_V2
     row["route_score"] = float(
-        weights["overflow_sum_percentile"] * row["overflow_sum_percentile"]
-        + weights["overflow_p95_percentile"] * row["overflow_p95_percentile"]
-        + weights["overflow_max_percentile"] * row["overflow_max_percentile"]
-        + weights["escape_penalty_percentile"] * row["escape_penalty_percentile"]
+        weights["overflow_sum_percentile"] * row.get("overflow_sum_percentile", 0.0)
+        + weights["overflow_p95_percentile"] * row.get("overflow_p95_percentile", 0.0)
+        + weights["overflow_max_percentile"] * row.get("overflow_max_percentile", 0.0)
+        + weights["escape_penalty_percentile"] * row.get("escape_penalty_percentile", 0.0)
     )
+    row["route_score_version"] = "v2"
     return row
 
 
@@ -471,7 +638,8 @@ def finalize_route_scores(rows: list[dict]) -> list[dict]:
     if not rows:
         return rows
 
-    field_names = [
+    use_v3 = any("congestion_overflow" in row for row in rows)
+    field_names = ROUTE_RAW_METRIC_FIELDS if use_v3 else [
         "overflow_sum",
         "overflow_p95",
         "overflow_max",
@@ -481,21 +649,20 @@ def finalize_route_scores(rows: list[dict]) -> list[dict]:
         field: percentile_rank(np.asarray([parse_float(row.get(field), 0.0) for row in rows], dtype=np.float64))
         for field in field_names
     }
-    weights = ROUTE_SCORE_WEIGHTS
     for i, row in enumerate(rows):
         route_score = 0.0
         for field in field_names:
             pct_name = f"{field}_percentile"
             row[pct_name] = float(percentiles[field][i])
-        route_score += weights["overflow_sum_percentile"] * row["overflow_sum_percentile"]
-        route_score += weights["overflow_p95_percentile"] * row["overflow_p95_percentile"]
-        route_score += weights["overflow_max_percentile"] * row["overflow_max_percentile"]
-        route_score += weights["escape_penalty_percentile"] * row["escape_penalty_percentile"]
+        weights = ROUTE_SCORE_WEIGHTS_V3 if use_v3 else ROUTE_SCORE_WEIGHTS_V2
+        for field, weight in weights.items():
+            route_score += weight * row.get(field, 0.0)
         row["route_score"] = float(route_score)
+        row["route_score_version"] = "v3" if use_v3 else "v2"
     return rows
 
 
-def score_layout_routability(layout: dict) -> dict:
+def score_layout_routability(layout: dict, include_graph_context: bool = False) -> dict:
     """Compute routability proxy metrics and fixed-order node features for one layout."""
     metadata = build_component_net_metadata()
     component_names: list[str] = metadata["component_names"]
@@ -508,11 +675,8 @@ def score_layout_routability(layout: dict) -> dict:
     grid_size = max(grid_h, grid_w)
     board_mask, board_meta = load_board_mask_for_grid(grid_size)
     board_span_x_mm, board_span_y_mm = infer_board_spans_mm(layout)
-    mm_per_cell = parse_float(layout.get("mm_per_cell"), 0.0)
-    if mm_per_cell <= 0:
-        scale = parse_float(board_meta.get("scale"), 0.0)
-        if scale > 0:
-            mm_per_cell = 1.0 / scale * (200.0 / grid_size)
+    mm_per_cell = _layout_mm_per_cell(layout, grid_size, board_meta)
+    legal_metrics = audit_layout_legality(layout)
 
     rules = load_rule_summary()
     clearance_gap_mil = _rule_mil_min(rules.get("clearance_rules", []), "gap", "generic_clearance", fallback=3.1)
@@ -525,10 +689,16 @@ def score_layout_routability(layout: dict) -> dict:
     clearance_cells = max(1, int(np.ceil(clearance_mm / max(mm_per_cell, 1e-6))))
     edge_gap_cells = max(1, int(np.ceil(edge_gap_mm / max(mm_per_cell, 1e-6))))
     trace_width_cells = max(1, int(np.ceil(trace_width_mm / max(mm_per_cell, 1e-6))))
+    routing_layer_count = max(1, len(rules.get("allowed_routing_layers", []) or []))
+    track_pitch_mil = max(preferred_width_mil + clearance_gap_mil, 1.0)
+    layer_factor = min(1.8, 0.65 + 0.12 * float(np.sqrt(routing_layer_count)))
+    track_pitch_factor = float(np.clip(16.0 / track_pitch_mil, 0.5, 1.5))
 
     valid_mask = (board_mask > 0.5).astype(np.float32)
+    keepout_mask = build_keepout_mask_for_grid(grid_size)
     occupancy = np.zeros((grid_size, grid_size), dtype=np.float32)
     component_centers: dict[str, tuple[float, float]] = {}
+    component_centers_mm: dict[str, tuple[float, float]] = {}
     component_centers_idx: dict[str, tuple[int, int]] = {}
     component_types: dict[str, str] = {}
     component_route_meta: dict[str, dict] = {}
@@ -560,6 +730,8 @@ def score_layout_routability(layout: dict) -> dict:
         route_component["length_mm"] = route_meta["route_h_mm"]
         route_component["x_mm"] = center_x_mm - route_meta["route_w_mm"] / 2.0
         route_component["y_mm"] = center_y_mm - route_meta["route_h_mm"] / 2.0
+        for grid_key in ("row", "col", "grid_h", "grid_w"):
+            route_component.pop(grid_key, None)
 
         row, col, comp_h, comp_w = _component_grid_box(
             route_component,
@@ -577,6 +749,7 @@ def score_layout_routability(layout: dict) -> dict:
         center_r = min(grid_size - 1, max(0, int(round(row + comp_h / 2.0 - 0.5))))
         center_c = min(grid_size - 1, max(0, int(round(col + comp_w / 2.0 - 0.5))))
         component_centers[name] = (float(center_c) / grid_size, float(center_r) / grid_size)
+        component_centers_mm[name] = (float(center_x_mm), float(center_y_mm))
         component_centers_idx[name] = (center_r, center_c)
         component_types[name] = (
             merged.get("type")
@@ -601,28 +774,51 @@ def score_layout_routability(layout: dict) -> dict:
         1.0,
     ).astype(np.float32)
     boundary_factor = valid_mask * (0.15 + 0.85 * edge_relief)
+    keepout_factor = np.where(keepout_mask > 0.5, 0.15, 1.0).astype(np.float32)
     shadow_factor = np.where(occupancy_shadow > 0.5, 0.45, 1.0).astype(np.float32)
     occupancy_factor = np.where(occupancy > 0.5, 0.08, 1.0).astype(np.float32)
-    capacity = valid_mask * boundary_factor * shadow_factor * occupancy_factor
+    capacity = (
+        valid_mask
+        * boundary_factor
+        * keepout_factor
+        * shadow_factor
+        * occupancy_factor
+        * layer_factor
+        * track_pitch_factor
+    ).astype(np.float32)
 
     demand = np.zeros_like(capacity, dtype=np.float32)
     net_bbox_area_sum = 0.0
     net_bbox_hpwl_sum = 0.0
     routed_net_count = 0
 
-    for pins in (netlist.get("nets") or {}).values():
-        comp_names = sorted(
-            {
-                pin.get("component", "")
-                for pin in pins
-                if pin.get("component", "") in component_centers_idx
-            }
-        )
-        if len(comp_names) < 2:
+    design_graph = load_cached_design_rule_graph()
+    net_items = design_graph.pads_by_net.items() if design_graph.pads_by_net else (netlist.get("nets") or {}).items()
+    for net_name, pins in net_items:
+        pin_points: list[tuple[int, int, str]] = []
+        if design_graph.pads_by_net:
+            for pin in pins:
+                center_mm = component_centers_mm.get(pin.refdes)
+                if center_mm is None:
+                    continue
+                x_mm = center_mm[0] + pin.local_dx_mm
+                y_mm = center_mm[1] + pin.local_dy_mm
+                row = max(0, min(grid_size - 1, int(np.floor(y_mm / max(mm_per_cell, 1e-6)))))
+                col = max(0, min(grid_size - 1, int(np.floor(x_mm / max(mm_per_cell, 1e-6)))))
+                pin_points.append((row, col, pin.refdes))
+        else:
+            for pin in pins:
+                refdes = pin.get("component", "")
+                if refdes in component_centers_idx:
+                    row, col = component_centers_idx[refdes]
+                    pin_points.append((row, col, refdes))
+
+        comp_names = sorted({refdes for _, _, refdes in pin_points if refdes in component_centers_idx})
+        if len(comp_names) < 2 or len(pin_points) < 2:
             continue
 
-        rows = [component_centers_idx[name][0] for name in comp_names]
-        cols = [component_centers_idx[name][1] for name in comp_names]
+        rows = [row for row, _, _ in pin_points]
+        cols = [col for _, col, _ in pin_points]
         min_r, max_r = min(rows), max(rows)
         min_c, max_c = min(cols), max(cols)
         span_r = max_r - min_r + 1
@@ -644,14 +840,40 @@ def score_layout_routability(layout: dict) -> dict:
         net_weight *= 1.0 + 0.10 * float(np.mean(pin_logs)) if pin_logs else 1.0
         net_weight *= 1.0 + 0.20 * min(1.5, float(np.mean(density_vals))) if density_vals else 1.0
         net_weight *= 1.0 + 0.10 * min(1.5, float(np.mean(pitch_vals))) if pitch_vals else 1.0
-        demand_add = net_weight * hpwl_cells / bbox_area
+        demand_add = 0.18 * net_weight * hpwl_cells / bbox_area
         demand[min_r:max_r + 1, min_c:max_c + 1] += demand_add
+        median_r = int(np.median(np.asarray(rows, dtype=np.int32)))
+        median_c = int(np.median(np.asarray(cols, dtype=np.int32)))
+        segment_value = net_weight / max(float(len(pin_points)), 1.0)
+        segment_half_width = max(0, trace_width_cells - 1)
+        for row, col, _ in pin_points:
+            _add_axis_segment(demand, row, col, median_r, col, segment_value, segment_half_width)
+            _add_axis_segment(demand, median_r, col, median_r, median_c, segment_value, segment_half_width)
         net_bbox_area_sum += float(bbox_area)
         net_bbox_hpwl_sum += hpwl_cells
         routed_net_count += 1
 
     overflow = np.maximum(demand - capacity, 0.0)
     valid_overflow = overflow[valid_mask > 0.5]
+    valid_capacity = capacity[valid_mask > 0.5]
+    overflow_sum = float(valid_overflow.sum()) if valid_overflow.size else 0.0
+    overflow_p95 = _safe_percentile(valid_overflow, 95.0)
+    overflow_p99 = _safe_percentile(valid_overflow, 99.0)
+    overflow_max = float(valid_overflow.max()) if valid_overflow.size else 0.0
+    overflow_mean = overflow_sum / max(float(valid_overflow.size), 1.0)
+    capacity_mean = float(valid_capacity.mean()) if valid_capacity.size else 0.0
+    capacity_p05 = _safe_percentile(valid_capacity, 5.0)
+    capacity_low_fraction = (
+        float((valid_capacity < 0.35 * max(layer_factor * track_pitch_factor, 1e-6)).mean())
+        if valid_capacity.size
+        else 0.0
+    )
+    capacity_deficit = _bounded01(0.65 * capacity_low_fraction + 0.35 * max(0.0, 0.45 - capacity_p05) / 0.45)
+    congestion_overflow = _bounded01(
+        0.40 * np.tanh(overflow_mean / 10.0)
+        + 0.35 * np.tanh(overflow_p95 / 80.0)
+        + 0.25 * np.tanh(overflow_max / 240.0)
+    )
 
     escape_penalty = 0.0
     for name in component_names:
@@ -683,9 +905,18 @@ def score_layout_routability(layout: dict) -> dict:
         )
         via_factor = 1.0 + 0.20 * route_meta.get("via_pressure", 0.0)
         escape_penalty += local_excess * degree_weight * type_bonus * pin_factor * density_factor * pitch_factor * via_factor
+    valid_cell_count = float(valid_mask.sum())
+    escape_score = _bounded01(np.tanh(escape_penalty / max(valid_cell_count * 100.0, 1.0)))
+    bad_tail_score = _bounded01(
+        max(
+            np.tanh(overflow_p99 / 140.0),
+            np.tanh(overflow_max / 280.0),
+            0.75 * escape_score + 0.25 * capacity_deficit,
+        )
+    )
 
     util_valid = float((occupancy * valid_mask).sum())
-    valid_cells = float(valid_mask.sum())
+    valid_cells = valid_cell_count
     utilization = util_valid / max(valid_cells, 1.0)
 
     local_density = maximum_filter(occupancy.astype(np.float32), size=5, mode="constant")
@@ -727,20 +958,63 @@ def score_layout_routability(layout: dict) -> dict:
             dtype=np.float32,
         )
 
-    return {
+    layout_hpwl_mm = parse_float(layout.get("hpwl_mm"), 0.0)
+    try:
+        pin_hpwl = compute_pin_aware_hpwl(layout, load_cached_design_rule_graph()).get("pin_hpwl_mm", 0.0)
+        if pin_hpwl > 0.0:
+            layout_hpwl_mm = float(pin_hpwl)
+    except Exception:
+        pass
+
+    result = {
         "grid_size": grid_size,
         "valid_mask_ratio": float(valid_mask.mean()),
         "utilization": float(utilization),
-        "overflow_sum": float(valid_overflow.sum()) if valid_overflow.size else 0.0,
-        "overflow_p95": _safe_percentile(valid_overflow, 95.0),
-        "overflow_max": float(valid_overflow.max()) if valid_overflow.size else 0.0,
+        "overflow_sum": float(overflow_sum),
+        "overflow_p95": float(overflow_p95),
+        "overflow_p99": float(overflow_p99),
+        "overflow_max": float(overflow_max),
+        "congestion_overflow": float(congestion_overflow),
+        "capacity_mean": float(capacity_mean),
+        "capacity_p05": float(capacity_p05),
+        "capacity_low_fraction": float(capacity_low_fraction),
+        "capacity_deficit": float(capacity_deficit),
+        "routing_layer_count": int(routing_layer_count),
+        "track_pitch_mil": float(track_pitch_mil),
         "escape_penalty": float(escape_penalty),
+        "escape_score": float(escape_score),
+        "bad_tail_score": float(bad_tail_score),
         "routed_net_count": int(routed_net_count),
         "net_bbox_area_mean": float(net_bbox_area_sum / max(routed_net_count, 1)),
         "net_bbox_hpwl_mean": float(net_bbox_hpwl_sum / max(routed_net_count, 1)),
         "node_features": node_features,
         "group_id": infer_layout_group_id(layout),
-        "layout_hpwl_mm": parse_float(layout.get("hpwl_mm"), 0.0),
+        "layout_hpwl_mm": float(layout_hpwl_mm),
+        "legal_flag": int(legal_metrics["legal_flag"]),
+        "overlap_cells": int(legal_metrics["overlap_cells"]),
+        "oob_count": int(legal_metrics["oob_count"]),
+        "invalid_mask_count": int(legal_metrics["invalid_mask_count"]),
+        "placed_component_count": int(legal_metrics["placed_component_count"]),
+        "missing_component_count": int(legal_metrics["missing_component_count"]),
+        "extra_component_count": int(legal_metrics["extra_component_count"]),
         "mean_pad_count": float(np.mean([meta.get("pad_count", 0.0) for meta in component_route_meta.values()])) if component_route_meta else 0.0,
         "mean_escape_pressure": float(np.mean([meta.get("escape_pressure", 0.0) for meta in component_route_meta.values()])) if component_route_meta else 0.0,
     }
+    if include_graph_context:
+        result["graph_context"] = {
+            "grid_size": int(grid_size),
+            "board_span_x_mm": float(board_span_x_mm),
+            "board_span_y_mm": float(board_span_y_mm),
+            "mm_per_cell": float(mm_per_cell),
+            "valid_mask": valid_mask.astype(np.float32),
+            "keepout_mask": keepout_mask.astype(np.float32),
+            "occupancy": occupancy.astype(np.float32),
+            "capacity": capacity.astype(np.float32),
+            "demand": demand.astype(np.float32),
+            "overflow": overflow.astype(np.float32),
+            "component_centers_mm": dict(component_centers_mm),
+            "component_centers_idx": dict(component_centers_idx),
+            "component_route_meta": dict(component_route_meta),
+            "component_types": dict(component_types),
+        }
+    return result

@@ -47,8 +47,24 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-test-groups", type=int, default=8, help="Minimum test group count.")
     p.add_argument(
         "--out-dir",
-        default=str(PIPELINE_ROOT / "routability_dataset_v2_ruleaware"),
+        default=str(PIPELINE_ROOT / "routability_dataset_v5_legal_footprint"),
         help="Output dataset directory.",
+    )
+    p.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="Keep illegal layouts in the dataset. Default is legal-only.",
+    )
+    p.add_argument(
+        "--emit-hetero-graph",
+        action="store_true",
+        help="Also write component-pad-net-region hetero_graphs.pt samples for the new physical GNN.",
+    )
+    p.add_argument(
+        "--hetero-region-grid",
+        type=int,
+        default=12,
+        help="Coarse board-region grid used by --emit-hetero-graph.",
     )
     return p
 
@@ -155,17 +171,43 @@ def build_grouped_split(
 
 def main() -> None:
     args = make_parser().parse_args()
+    hetero_builder = None
+    hetero_manifest = None
+    torch_mod = None
+    if args.emit_hetero_graph:
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+            from physical_hetero_graph import build_layout_physical_hetero_data, hetero_manifest as make_hetero_manifest
+        except ImportError as exc:  # pragma: no cover
+            raise ImportError("--emit-hetero-graph requires torch and torch_geometric.") from exc
+        hetero_builder = build_layout_physical_hetero_data
+        hetero_manifest = make_hetero_manifest
+
     layout_dir = PIPELINE_ROOT / "inputs" / "layouts"
     layout_rows, scanned_files = collect_layout_rows(layout_dir, args.layout_glob, args.limit)
     net_meta = build_component_net_metadata()
 
     node_feature_rows: list[np.ndarray] = []
+    hetero_graph_rows: list[object] = []
     csv_rows: list[dict] = []
     group_ids: list[str] = []
 
-    for sample_id, layout in enumerate(layout_rows):
-        result = score_layout_routability(layout)
+    skipped_invalid = 0
+    for layout in layout_rows:
+        result = score_layout_routability(layout, include_graph_context=bool(args.emit_hetero_graph))
+        if not args.allow_invalid and int(result.get("legal_flag", 0)) != 1:
+            skipped_invalid += 1
+            continue
+        sample_id = len(csv_rows)
         node_feature_rows.append(result["node_features"])
+        if hetero_builder is not None:
+            hetero_graph_rows.append(
+                hetero_builder(
+                    layout,
+                    result,
+                    region_grid=int(args.hetero_region_grid),
+                )
+            )
         group_ids.append(result["group_id"])
         csv_rows.append(
             {
@@ -177,10 +219,25 @@ def main() -> None:
                 "layout_source_file": layout.get("_layout_source_file", ""),
                 "layout_hpwl_mm": f"{result['layout_hpwl_mm']:.6f}",
                 "route_score": "",
+                "route_score_version": "",
+                "legal_flag": int(result["legal_flag"]),
+                "overlap_cells": int(result["overlap_cells"]),
+                "oob_count": int(result["oob_count"]),
+                "invalid_mask_count": int(result["invalid_mask_count"]),
+                "placed_component_count": int(result["placed_component_count"]),
+                "missing_component_count": int(result["missing_component_count"]),
                 "overflow_sum": f"{result['overflow_sum']:.6f}",
                 "overflow_p95": f"{result['overflow_p95']:.6f}",
+                "overflow_p99": f"{result['overflow_p99']:.6f}",
                 "overflow_max": f"{result['overflow_max']:.6f}",
+                "congestion_overflow": f"{result['congestion_overflow']:.6f}",
+                "capacity_mean": f"{result['capacity_mean']:.6f}",
+                "capacity_p05": f"{result['capacity_p05']:.6f}",
+                "capacity_low_fraction": f"{result['capacity_low_fraction']:.6f}",
+                "capacity_deficit": f"{result['capacity_deficit']:.6f}",
                 "escape_penalty": f"{result['escape_penalty']:.6f}",
+                "escape_score": f"{result['escape_score']:.6f}",
+                "bad_tail_score": f"{result['bad_tail_score']:.6f}",
                 "utilization": f"{result['utilization']:.6f}",
                 "valid_mask_ratio": f"{result['valid_mask_ratio']:.6f}",
                 "routed_net_count": result["routed_net_count"],
@@ -189,6 +246,12 @@ def main() -> None:
                 "mean_pad_count": f"{result['mean_pad_count']:.6f}",
                 "mean_escape_pressure": f"{result['mean_escape_pressure']:.6f}",
             }
+        )
+
+    if not csv_rows:
+        raise RuntimeError(
+            "No layouts remained after legality filtering. "
+            "Use --allow-invalid only for auditing old invalid layout libraries."
         )
 
     finalize_route_scores(csv_rows)
@@ -216,6 +279,11 @@ def main() -> None:
     np.save(out_dir / "edge_index.npy", net_meta["edge_index"])
     np.save(out_dir / "targets.npy", targets)
     np.save(out_dir / "sample_weight.npy", sample_weight)
+    if args.emit_hetero_graph:
+        if torch_mod is None or len(hetero_graph_rows) != len(csv_rows):
+            raise RuntimeError("Internal error while building hetero graph rows.")
+        torch_mod.save(hetero_graph_rows, out_dir / "hetero_graphs.pt")
+        write_json(out_dir / "hetero_graph_manifest.json", hetero_manifest(int(args.hetero_region_grid)))
     write_csv(
         out_dir / "sample_index.csv",
         [
@@ -227,14 +295,33 @@ def main() -> None:
             "layout_source_file",
             "layout_hpwl_mm",
             "route_score",
+            "route_score_version",
+            "legal_flag",
+            "overlap_cells",
+            "oob_count",
+            "invalid_mask_count",
+            "placed_component_count",
+            "missing_component_count",
             "overflow_sum",
             "overflow_p95",
+            "overflow_p99",
             "overflow_max",
+            "congestion_overflow",
+            "capacity_mean",
+            "capacity_p05",
+            "capacity_low_fraction",
+            "capacity_deficit",
             "escape_penalty",
+            "escape_score",
+            "bad_tail_score",
             "overflow_sum_percentile",
             "overflow_p95_percentile",
+            "overflow_p99_percentile",
             "overflow_max_percentile",
+            "congestion_overflow_percentile",
+            "capacity_deficit_percentile",
             "escape_penalty_percentile",
+            "bad_tail_score_percentile",
             "utilization",
             "valid_mask_ratio",
             "routed_net_count",
@@ -250,11 +337,13 @@ def main() -> None:
     write_json(
         out_dir / "manifest.json",
         {
-            "schema_version": "routability_dataset_v2_ruleaware",
+            "schema_version": "routability_dataset_v5_legal_footprint",
             "created_at": utc_now(),
             "layout_input_dir": str(layout_dir),
             "layout_globs": args.layout_glob or ["layouts_*.jsonl"],
             "scanned_files": scanned_files,
+            "allow_invalid": bool(args.allow_invalid),
+            "skipped_invalid_layouts": int(skipped_invalid),
             "num_samples": int(targets.shape[0]),
             "num_groups": int(len(set(group_ids))),
             "component_count": int(len(net_meta["component_names"])),
@@ -279,17 +368,36 @@ def main() -> None:
             "raw_metric_fields": [
                 "overflow_sum",
                 "overflow_p95",
+                "overflow_p99",
                 "overflow_max",
+                "congestion_overflow",
+                "capacity_deficit",
                 "escape_penalty",
+                "bad_tail_score",
             ],
-            "proxy_variant": "hw_v24_ruleaware_pcbdoc_v1",
+            "legality_fields": [
+                "legal_flag",
+                "overlap_cells",
+                "oob_count",
+                "invalid_mask_count",
+                "placed_component_count",
+                "missing_component_count",
+            ],
+            "proxy_variant": "hw_v24_route_score_v4_pinaware_physical_footprint",
+            "footprint_source": "design_rule_graph body/copper/pad/keepout bbox plus clearance",
             "geometry_summary": str(
                 PIPELINE_ROOT / "analysis" / "hw_v24_pcb_geometry" / "HW_V2.4_geometry_summary.json"
             ),
             "rule_summary": str(
                 PIPELINE_ROOT / "analysis" / "hw_v24_routing_rules" / "HW_V2.4_summary.json"
             ),
-            "route_score_formula": "0.35*overflow_sum_pct + 0.25*overflow_p95_pct + 0.20*overflow_max_pct + 0.20*escape_penalty_pct",
+            "route_score_formula": "0.45*congestion_overflow_pct + 0.15*capacity_deficit_pct + 0.25*escape_penalty_pct + 0.15*bad_tail_score_pct",
+            "hetero_graphs": {
+                "enabled": bool(args.emit_hetero_graph),
+                "path": "hetero_graphs.pt" if args.emit_hetero_graph else "",
+                "region_grid": int(args.hetero_region_grid),
+                "schema": "physical_hetero_graph_v1" if args.emit_hetero_graph else "",
+            },
             "grouping_rule": "original/perturbed anchor when available, else layout_id",
             "split_keys": list(splits.keys()),
             "split_seeds": split_seeds,
