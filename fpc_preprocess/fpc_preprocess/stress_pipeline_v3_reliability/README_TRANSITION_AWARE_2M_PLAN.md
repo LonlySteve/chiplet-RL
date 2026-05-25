@@ -36,7 +36,7 @@ inside this first PPO comparison.
 Use one self-contained remote root:
 
 ```bash
-export FLEX_ROOT=/root/flexchip
+export FLEX_ROOT=/root/shared-nvme/flexchip
 export REPO=$FLEX_ROOT/chiplet-RL
 export RUN_ID=v6_transition_aware_2m_$(date +%Y%m%d_%H%M%S)
 export RUN_ROOT=$REPO/fpc_preprocess/fpc_preprocess/stress_pipeline_v3_reliability/ppo_runs/$RUN_ID
@@ -67,7 +67,7 @@ Then copy only data/model artifacts that are not in git:
 $REMOTE = "ssh.zw1.paratera.com"
 $USER = "root@ackcs-00gjgzip"
 $PORT = "2222"
-$RROOT = "/root/flexchip/chiplet-RL"
+$RROOT = "/root/shared-nvme/flexchip/chiplet-RL"
 
 scp -P $PORT -o User="$USER" -r `
   "$env:USERPROFILE\Desktop\1\fpc_preprocess\fpc_preprocess\stress_pipeline_v3_reliability\routability_dataset_v6_legal_tail_hetero_trainref" `
@@ -91,7 +91,7 @@ Create an isolated environment. Verify the actual remote `torch` version before
 installing PyG wheels.
 
 ```bash
-cd /root/flexchip/chiplet-RL
+cd /root/shared-nvme/flexchip/chiplet-RL
 python -m venv .venv_pyg_accel
 source .venv_pyg_accel/bin/activate
 python -m pip install --upgrade pip
@@ -289,7 +289,7 @@ New-Item -ItemType Directory -Force `
   "$env:USERPROFILE\Desktop\1\remote_backups\v6_transition_aware_2m" | Out-Null
 
 scp -P 2222 -o User="root@ackcs-00gjgzip" `
-  "ssh.zw1.paratera.com:/root/flexchip/backups/<RUN_ID>/*.tar.gz" `
+  "ssh.zw1.paratera.com:/root/shared-nvme/flexchip/backups/<RUN_ID>/*.tar.gz" `
   "$env:USERPROFILE\Desktop\1\remote_backups\v6_transition_aware_2m\"
 ```
 

@@ -10,7 +10,7 @@ set -euo pipefail
 # controlled smoke or if serial execution is acceptable.
 
 EXECUTE="${EXECUTE:-0}"
-FLEX_ROOT="${FLEX_ROOT:-/root/flexchip}"
+FLEX_ROOT="${FLEX_ROOT:-/root/shared-nvme/flexchip}"
 REPO="${REPO:-$FLEX_ROOT/chiplet-RL}"
 PY="${PY:-$REPO/.venv_pyg_accel/bin/python}"
 RUN_ID="${RUN_ID:-v6_transition_aware_2m_$(date +%Y%m%d_%H%M%S)}"
