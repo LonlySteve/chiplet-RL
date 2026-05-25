@@ -272,6 +272,12 @@ class PhysicalHeteroGNNEncoder(nn.Module):
         pressure = torch.clamp(demand - capacity, min=0.0)
         return torch.clamp(overflow + overflow_max + 0.25 * pressure + 0.10 * density + 0.10 * keepout, min=0.0)
 
+    @staticmethod
+    def _normalize_embedding(x: torch.Tensor) -> torch.Tensor:
+        if x.numel() == 0:
+            return x
+        return F.layer_norm(x, (x.shape[1],))
+
     def encode_dict(
         self,
         x_dict: dict[str, torch.Tensor],
@@ -350,6 +356,9 @@ class PhysicalHeteroGNNEncoder(nn.Module):
                 )
 
         if self.include_structural_pools:
+            layout_embedding = self._normalize_embedding(layout_embedding)
+            component_embedding = self._normalize_embedding(component_embedding)
+            region_risk_embedding = self._normalize_embedding(region_risk_embedding)
             embedding = torch.cat([layout_embedding, component_embedding, region_risk_embedding], dim=1)
         else:
             embedding = layout_embedding
