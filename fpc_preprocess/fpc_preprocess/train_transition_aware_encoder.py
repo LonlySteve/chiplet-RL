@@ -1,8 +1,14 @@
-"""Train a lightweight transition-aware physical hetero encoder.
+"""Train a lightweight model-based transition-aware physical hetero encoder.
 
-This is not a full TTDM decoder/dynamics model.  It uses current PPO states and
-legal actions to learn immediate transition targets, then exports only the
-PhysicalHeteroGNNEncoder weights so train_fpc_rl.py can load them with:
+This is not a full TTDM ODE/reverse-dynamics implementation. It learns a small
+state-action transition model with:
+
+  z_t = encoder(state_t)
+  z_hat_{t+1} = dynamics(z_t, action)
+  decoder(z_t), decoder(z_hat_{t+1}) -> region-demand summaries
+
+It still exports the PhysicalHeteroGNNEncoder weights so train_fpc_rl.py can
+load them with:
 
   --gat-variant physical_hetero --gat-weights-path path/to/best_encoder.pt
 """
@@ -47,6 +53,28 @@ ACTION_FEATURE_NAMES = [
     "is_passive",
     "progress",
 ]
+DATASET_SCHEMA_VERSION = "transition_dataset_v2_model_based"
+BASE_ARRAY_FIELDS = [
+    "density_map",
+    "canvas_mask",
+    "boundary_dist",
+    "connect_heat",
+    "component_features",
+    "node_positions",
+    "action_features",
+    "targets",
+    "episode",
+    "step",
+    "action",
+]
+MODEL_BASED_FIELDS = [
+    "next_density_map",
+    "next_canvas_mask",
+    "next_boundary_dist",
+    "next_connect_heat",
+    "next_node_positions",
+    "current_region_demand",
+]
 
 
 def set_seed(seed: int) -> None:
@@ -69,6 +97,10 @@ def block_mean(values: np.ndarray, out_size: int) -> np.ndarray:
     if values.shape == (out_size, out_size):
         return values.astype(np.float32, copy=True)
     src_h, src_w = values.shape
+    if src_h % out_size == 0 and src_w % out_size == 0:
+        row_factor = src_h // out_size
+        col_factor = src_w // out_size
+        return values.reshape(out_size, row_factor, out_size, col_factor).mean(axis=(1, 3)).astype(np.float32)
     row_edges = np.linspace(0, src_h, out_size + 1)
     col_edges = np.linspace(0, src_w, out_size + 1)
     out = np.zeros((out_size, out_size), dtype=np.float32)
@@ -198,6 +230,66 @@ def load_existing(dataset_dir: Path) -> tuple[dict[str, np.ndarray] | None, dict
         return arrays, json.load(f)
 
 
+def validate_transition_schema(arrays: dict[str, np.ndarray], meta: dict) -> None:
+    schema = str((meta or {}).get("schema_version", ""))
+    if schema != DATASET_SCHEMA_VERSION:
+        raise ValueError(
+            f"Transition dataset schema is {schema!r}, expected {DATASET_SCHEMA_VERSION!r}. "
+            "Rebuild with the build subcommand and --overwrite."
+        )
+    missing_meta = [
+        key
+        for key in ["grid_size", "obs_grid_size", "region_grid", "hpwl_mode", "target_names", "action_feature_names"]
+        if key not in meta
+    ]
+    if missing_meta:
+        raise ValueError(f"Transition dataset metadata is missing {missing_meta}. Rebuild with --overwrite.")
+    missing = [key for key in BASE_ARRAY_FIELDS + MODEL_BASED_FIELDS if key not in arrays]
+    if missing:
+        raise ValueError(f"Transition dataset is missing required fields {missing}. Rebuild with --overwrite.")
+
+    n = int(arrays["targets"].shape[0])
+    inconsistent = [key for key in BASE_ARRAY_FIELDS + MODEL_BASED_FIELDS if int(arrays[key].shape[0]) != n]
+    if inconsistent:
+        raise ValueError(f"Transition dataset fields have inconsistent sample counts: {inconsistent}.")
+
+    region_grid = int(meta.get("region_grid", 0))
+    region_dim = region_grid * region_grid
+    expected_target_dim = len(SCALAR_TARGETS) + region_dim
+    if int(arrays["targets"].shape[1]) != expected_target_dim:
+        raise ValueError(
+            f"Transition target dim is {arrays['targets'].shape[1]}, expected {expected_target_dim} "
+            f"from region_grid={region_grid}."
+        )
+    if len(meta.get("target_names", [])) != expected_target_dim:
+        raise ValueError(f"target_names length must be {expected_target_dim}.")
+    if list(meta.get("action_feature_names", [])) != ACTION_FEATURE_NAMES:
+        raise ValueError("action_feature_names does not match the current transition action feature schema.")
+    if int(arrays["action_features"].shape[1]) != len(ACTION_FEATURE_NAMES):
+        raise ValueError(f"action_features dim must be {len(ACTION_FEATURE_NAMES)}.")
+    if int(arrays["current_region_demand"].shape[1]) != region_dim:
+        raise ValueError(
+            f"current_region_demand dim is {arrays['current_region_demand'].shape[1]}, expected {region_dim}."
+        )
+
+
+def validate_resume_args(meta: dict, args: argparse.Namespace) -> None:
+    expected = {
+        "grid_size": int(args.grid_size),
+        "obs_grid_size": int(args.obs_grid_size),
+        "region_grid": int(args.region_grid),
+        "hpwl_mode": str(args.hpwl_mode),
+    }
+    mismatches = {
+        key: (meta.get(key), value)
+        for key, value in expected.items()
+        if meta.get(key) != value
+    }
+    if mismatches:
+        details = ", ".join(f"{key}: existing={old!r} requested={new!r}" for key, (old, new) in mismatches.items())
+        raise ValueError(f"Refusing to resume transition dataset with incompatible settings: {details}.")
+
+
 def save_transition_dataset(dataset_dir: Path, arrays: dict[str, np.ndarray], meta: dict, rows: list[dict]) -> None:
     dataset_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(npz_path(dataset_dir), **arrays)
@@ -224,6 +316,8 @@ def build_dataset(args: argparse.Namespace) -> None:
     existing, existing_meta = load_existing(dataset_dir)
     rows = read_index_rows(dataset_dir)
     if existing is not None and not args.overwrite:
+        validate_transition_schema(existing, existing_meta or {})
+        validate_resume_args(existing_meta or {}, args)
         count = int(existing["targets"].shape[0])
         if count >= args.num_transitions:
             print(f"Existing transition dataset already has {count} samples: {dataset_dir}")
@@ -235,12 +329,16 @@ def build_dataset(args: argparse.Namespace) -> None:
         rows = []
 
     map_keys = ["density_map", "canvas_mask", "boundary_dist", "connect_heat"]
+    next_map_keys = [f"next_{key}" for key in map_keys]
     buffers: dict[str, list[np.ndarray]] = {key: [] for key in map_keys}
     buffers.update(
         {
+            **{key: [] for key in next_map_keys},
             "component_features": [],
             "node_positions": [],
+            "next_node_positions": [],
             "action_features": [],
+            "current_region_demand": [],
             "targets": [],
             "episode": [],
             "step": [],
@@ -254,7 +352,10 @@ def build_dataset(args: argparse.Namespace) -> None:
     env = FPCPlacementEnv(grid_size=args.grid_size, hpwl_mode=args.hpwl_mode)
     rng = np.random.default_rng(args.seed + 17)
     sample_count = len(buffers["targets"])
-    episode = int(max([int(row.get("episode", -1)) for row in rows], default=-1)) + 1
+    if existing is not None and "episode" in existing and np.asarray(existing["episode"]).size:
+        episode = int(np.asarray(existing["episode"]).reshape(-1).max()) + 1
+    else:
+        episode = int(max([int(row.get("episode", -1)) for row in rows], default=-1)) + 1
 
     max_episodes = max(args.max_episodes, 1)
     attempted_episodes = 0
@@ -281,6 +382,8 @@ def build_dataset(args: argparse.Namespace) -> None:
 
             next_hpwl = float(env._compute_hpwl())
             next_proxy = partial_route_proxy(next_obs, args.region_grid)
+            next_obs_small = downsample_obs(next_obs, args.obs_grid_size)
+            current_region_demand = np.asarray(prev_proxy["region_demand"], dtype=np.float32).reshape(-1)
             region_demand = np.asarray(next_proxy["region_demand"], dtype=np.float32).reshape(-1)
 
             target = np.concatenate(
@@ -298,9 +401,12 @@ def build_dataset(args: argparse.Namespace) -> None:
             )
             for key in map_keys:
                 buffers[key].append(obs_small[key])
+                buffers[f"next_{key}"].append(next_obs_small[key])
             buffers["component_features"].append(obs_small["component_features"])
             buffers["node_positions"].append(obs_small["node_positions"])
+            buffers["next_node_positions"].append(next_obs_small["node_positions"])
             buffers["action_features"].append(act_feat)
+            buffers["current_region_demand"].append(current_region_demand)
             buffers["targets"].append(target)
             buffers["episode"].append(np.asarray(episode, dtype=np.int32))
             buffers["step"].append(np.asarray(step, dtype=np.int16))
@@ -345,7 +451,7 @@ def build_dataset(args: argparse.Namespace) -> None:
         )
     target_names = SCALAR_TARGETS + [f"next_region_demand_{i:03d}" for i in range(args.region_grid * args.region_grid)]
     meta = {
-        "schema_version": "transition_dataset_v1",
+        "schema_version": DATASET_SCHEMA_VERSION,
         "num_samples": int(arrays["targets"].shape[0]),
         "grid_size": int(args.grid_size),
         "obs_grid_size": int(args.obs_grid_size),
@@ -354,6 +460,14 @@ def build_dataset(args: argparse.Namespace) -> None:
         "target_names": target_names,
         "action_feature_names": ACTION_FEATURE_NAMES,
         "route_label": "partial_route_proxy_from_density_capacity_demand_maps",
+        "model_based_fields": [
+            "next_density_map",
+            "next_canvas_mask",
+            "next_boundary_dist",
+            "next_connect_heat",
+            "next_node_positions",
+            "current_region_demand",
+        ],
         "existing_meta": existing_meta or {},
     }
     save_transition_dataset(dataset_dir, arrays, meta, rows)
@@ -376,7 +490,13 @@ class TransitionDataset(Dataset):
             "boundary_dist": torch.from_numpy(self.arrays["boundary_dist"][idx]).float(),
             "connect_heat": torch.from_numpy(self.arrays["connect_heat"][idx]).float(),
             "node_positions": torch.from_numpy(self.arrays["node_positions"][idx]).float(),
+            "next_density_map": torch.from_numpy(self.arrays["next_density_map"][idx]).float(),
+            "next_canvas_mask": torch.from_numpy(self.arrays["next_canvas_mask"][idx]).float(),
+            "next_boundary_dist": torch.from_numpy(self.arrays["next_boundary_dist"][idx]).float(),
+            "next_connect_heat": torch.from_numpy(self.arrays["next_connect_heat"][idx]).float(),
+            "next_node_positions": torch.from_numpy(self.arrays["next_node_positions"][idx]).float(),
             "action_features": torch.from_numpy(self.arrays["action_features"][idx]).float(),
+            "current_region_demand": torch.from_numpy(self.arrays["current_region_demand"][idx]).float(),
             "targets": torch.from_numpy(self.arrays["targets"][idx]).float(),
         }
 
@@ -418,21 +538,47 @@ class TransitionAwareModel(nn.Module):
         self.encoder.train()
         for param in self.encoder.parameters():
             param.requires_grad = True
-        self.head = nn.Sequential(
+        self.target_head = nn.Sequential(
             nn.Linear(self.encoder.embedding_dim + len(ACTION_FEATURE_NAMES), hidden_dim * 2),
             nn.ReLU(inplace=True),
             nn.Linear(hidden_dim * 2, target_dim),
         )
+        self.dynamics = nn.Sequential(
+            nn.Linear(self.encoder.embedding_dim + len(ACTION_FEATURE_NAMES), hidden_dim * 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim * 2, self.encoder.embedding_dim),
+        )
+        region_dim = target_dim - len(SCALAR_TARGETS)
+        self.region_decoder = nn.Sequential(
+            nn.Linear(self.encoder.embedding_dim, hidden_dim * 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim * 2, region_dim),
+        )
 
-    def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    def encode_state(self, batch: dict[str, torch.Tensor], prefix: str = "") -> torch.Tensor:
         observations = {
-            "density_map": batch["density_map"],
-            "canvas_mask": batch["canvas_mask"],
-            "boundary_dist": batch["boundary_dist"],
-            "connect_heat": batch["connect_heat"],
+            "density_map": batch[f"{prefix}density_map"],
+            "canvas_mask": batch[f"{prefix}canvas_mask"],
+            "boundary_dist": batch[f"{prefix}boundary_dist"],
+            "connect_heat": batch[f"{prefix}connect_heat"],
         }
-        embedding = self.graph_builder._gat_forward_physical_hetero(observations, batch["node_positions"])
-        return self.head(torch.cat([embedding, batch["action_features"]], dim=1))
+        positions_key = f"{prefix}node_positions" if prefix else "node_positions"
+        return self.graph_builder._gat_forward_physical_hetero(observations, batch[positions_key])
+
+    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        embedding = self.encode_state(batch)
+        action_embedding = torch.cat([embedding, batch["action_features"]], dim=1)
+        pred_next_embedding = self.dynamics(action_embedding)
+        with torch.no_grad():
+            next_embedding = self.encode_state(batch, prefix="next_")
+        return {
+            "target_pred": self.target_head(action_embedding),
+            "embedding": embedding,
+            "next_embedding": next_embedding,
+            "pred_next_embedding": pred_next_embedding,
+            "current_region_pred": self.region_decoder(embedding),
+            "next_region_pred": self.region_decoder(pred_next_embedding),
+        }
 
 
 def move_batch(batch: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
@@ -489,10 +635,23 @@ def evaluate_model(
     std = std.to(device)
     pred_rows = []
     true_rows = []
+    latent_losses = []
+    decoder_losses = []
     with torch.no_grad():
         for batch in loader:
             batch = move_batch(batch, device)
-            pred = model(batch) * std + mean
+            output = model(batch)
+            pred = output["target_pred"] * std + mean
+            next_region_target = batch["targets"][:, len(SCALAR_TARGETS):]
+            latent_losses.append(
+                F.smooth_l1_loss(output["pred_next_embedding"], output["next_embedding"]).cpu().item()
+            )
+            decoder_losses.append(
+                (
+                    F.smooth_l1_loss(output["current_region_pred"], batch["current_region_demand"])
+                    + F.smooth_l1_loss(output["next_region_pred"], next_region_target)
+                ).cpu().item()
+            )
             pred_rows.append(pred.cpu().numpy())
             true_rows.append(batch["targets"].cpu().numpy())
     y_pred = np.concatenate(pred_rows, axis=0) if pred_rows else np.zeros((0, mean.numel()), dtype=np.float32)
@@ -510,7 +669,12 @@ def evaluate_model(
         }
     region_mse = float(np.mean(np.square(y_pred[:, len(SCALAR_TARGETS):] - y_true[:, len(SCALAR_TARGETS):])))
     score = float(np.mean(rmse[: len(SCALAR_TARGETS)]) + 0.25 * math.sqrt(max(region_mse, 0.0)))
-    return score, {"scalar": scalar, "region_demand_mse": region_mse}
+    return score, {
+        "scalar": scalar,
+        "region_demand_mse": region_mse,
+        "latent_smooth_l1": float(np.mean(latent_losses)) if latent_losses else 0.0,
+        "decoder_smooth_l1": float(np.mean(decoder_losses)) if decoder_losses else 0.0,
+    }
 
 
 def train_encoder(args: argparse.Namespace) -> None:
@@ -519,6 +683,7 @@ def train_encoder(args: argparse.Namespace) -> None:
     arrays, meta = load_existing(dataset_dir)
     if arrays is None or meta is None:
         raise FileNotFoundError(f"Transition dataset not found: {dataset_dir}. Run the build subcommand first.")
+    validate_transition_schema(arrays, meta)
 
     device = resolve_device(args.device)
     out_dir = Path(args.out_dir)
@@ -564,10 +729,22 @@ def train_encoder(args: argparse.Namespace) -> None:
         for batch in train_loader:
             batch = move_batch(batch, device)
             target = (batch["targets"] - mean_d) / std_d
-            pred = model(batch)
-            scalar_loss = F.smooth_l1_loss(pred[:, :3], target[:, :3])
-            region_loss = F.smooth_l1_loss(pred[:, 3:], target[:, 3:])
-            loss = scalar_loss + float(args.region_loss_weight) * region_loss
+            output = model(batch)
+            pred = output["target_pred"]
+            scalar_loss = F.smooth_l1_loss(pred[:, : len(SCALAR_TARGETS)], target[:, : len(SCALAR_TARGETS)])
+            region_loss = F.smooth_l1_loss(pred[:, len(SCALAR_TARGETS):], target[:, len(SCALAR_TARGETS):])
+            next_region_target = batch["targets"][:, len(SCALAR_TARGETS):]
+            decoder_loss = (
+                F.smooth_l1_loss(output["current_region_pred"], batch["current_region_demand"])
+                + F.smooth_l1_loss(output["next_region_pred"], next_region_target)
+            )
+            latent_loss = F.smooth_l1_loss(output["pred_next_embedding"], output["next_embedding"].detach())
+            loss = (
+                scalar_loss
+                + float(args.region_loss_weight) * region_loss
+                + float(args.decoder_loss_weight) * decoder_loss
+                + float(args.latent_loss_weight) * latent_loss
+            )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if args.grad_clip > 0.0:
@@ -584,10 +761,26 @@ def train_encoder(args: argparse.Namespace) -> None:
             best_summary = val_summary
             torch.save(model.state_dict(), out_dir / "best_model.pt")
             torch.save(model.encoder.state_dict(), out_dir / "best_encoder.pt")
+            torch.save(
+                {
+                    "schema_version": "transition_latent_dynamics_v1",
+                    "model_state_dict": model.state_dict(),
+                    "encoder_state_dict": model.encoder.state_dict(),
+                    "target_names": meta["target_names"],
+                    "action_feature_names": meta["action_feature_names"],
+                    "target_mean": mean,
+                    "target_std": std,
+                    "obs_grid_size": int(meta["obs_grid_size"]),
+                    "region_grid": int(meta["region_grid"]),
+                    "hidden_dim": int(args.hidden_dim),
+                    "hetero_layers": int(args.hetero_layers),
+                },
+                out_dir / "best_transition_model.pt",
+            )
 
     torch.save({"mean": mean, "std": std, "target_names": meta["target_names"]}, out_dir / "target_normalization.pt")
     summary = {
-        "schema_version": "transition_aware_encoder_v1",
+        "schema_version": "transition_aware_encoder_decoder_v1",
         "dataset_dir": str(dataset_dir),
         "samples": int(arrays["targets"].shape[0]),
         "train_samples": int(train_idx.shape[0]),
@@ -595,7 +788,9 @@ def train_encoder(args: argparse.Namespace) -> None:
         "best_score": float(best_score),
         "best_summary": best_summary,
         "exported_encoder": str(out_dir / "best_encoder.pt"),
+        "exported_transition_model": str(out_dir / "best_transition_model.pt"),
         "ppo_usage": "--gat-variant physical_hetero --gat-weights-path <out-dir>/best_encoder.pt --freeze-gat",
+        "model_based_usage": "Use best_transition_model.pt for latent one-step rollout scoring before PPO integration.",
     }
     with (out_dir / "summary.json").open("w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
@@ -615,7 +810,7 @@ def make_parser() -> argparse.ArgumentParser:
     b.add_argument("--hpwl-mode", choices=["legacy", "pin"], default="pin")
     b.add_argument("--seed", type=int, default=42)
     b.add_argument("--overwrite", action="store_true")
-    b.add_argument("--max-episodes", type=int, default=200, help="Fail-fast cap for transition collection.")
+    b.add_argument("--max-episodes", type=int, default=400, help="Fail-fast cap for transition collection.")
 
     t = sub.add_parser("train", help="Train transition-aware model and export encoder checkpoint.")
     t.add_argument("--dataset-dir", default=str(DEFAULT_DATASET_DIR))
@@ -628,6 +823,8 @@ def make_parser() -> argparse.ArgumentParser:
     t.add_argument("--hidden-dim", type=int, default=64)
     t.add_argument("--hetero-layers", type=int, default=2)
     t.add_argument("--region-loss-weight", type=float, default=0.25)
+    t.add_argument("--decoder-loss-weight", type=float, default=0.25)
+    t.add_argument("--latent-loss-weight", type=float, default=0.10)
     t.add_argument("--val-fraction", type=float, default=0.20)
     t.add_argument("--grad-clip", type=float, default=1.0)
     t.add_argument("--seed", type=int, default=42)

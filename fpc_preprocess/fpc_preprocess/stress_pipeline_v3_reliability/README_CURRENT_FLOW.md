@@ -138,11 +138,16 @@ B slightly improves stochastic bad-tail and feasible rate, but worsens HPWL and
 route_score. Do not treat B as a clear win yet; C finetuning should wait for a
 stronger B or a revised transfer/reward setup.
 
-## Transition-Aware Encoder V1
+## Transition-Aware Model V1
 
-This is a lightweight alternative to full TTDM-style decoder/dynamics modeling.
-It samples legal PPO environment transitions `(state, action, next_state)` and
-trains the physical-hetero state encoder plus an action head to predict:
+This is a lightweight model-based transition pretraining path. It samples legal
+PPO environment transitions `(state, action, next_state)` and trains:
+
+- a physical-hetero state encoder `z_t = encoder(state_t)`;
+- an action-conditioned latent dynamics head `z_hat_{t+1} = f(z_t, action)`;
+- a shared region decoder that reconstructs current demand and decodes predicted
+  next demand;
+- a supervised target head for immediate transition labels:
 
 - `delta_hpwl`: immediate pin-aware HPWL change after the action.
 - `delta_route_score`: immediate partial-route proxy change from density,
@@ -165,10 +170,11 @@ Build a small transition dataset:
   --grid-size 200 `
   --obs-grid-size 40 `
   --region-grid 12 `
-  --hpwl-mode pin
+  --hpwl-mode pin `
+  --max-episodes 400
 ```
 
-Train and export the encoder:
+Train and export both the encoder and the one-step latent transition model:
 
 ```powershell
 .\.venv_pyg_accel\Scripts\python.exe fpc_preprocess\fpc_preprocess\train_transition_aware_encoder.py train `
@@ -185,6 +191,11 @@ Use the exported encoder in PPO with the existing physical-hetero path:
 ```powershell
 --gat-variant physical_hetero --gat-weights-path fpc_preprocess\fpc_preprocess\stress_pipeline_v3_reliability\models\transition_aware_v1\best_encoder.pt --freeze-gat
 ```
+
+`best_transition_model.pt` stores the encoder, latent dynamics, decoder, target
+normalization, and metadata. It is suitable for later model-based rollout
+scoring or candidate-action filtering, but the current PPO comparison still uses
+only `best_encoder.pt`.
 
 ## Implementation Notes
 
