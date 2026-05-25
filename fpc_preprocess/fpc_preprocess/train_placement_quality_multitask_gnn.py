@@ -61,6 +61,7 @@ class MultiTaskPlacementGNN(nn.Module):
         target_count: int,
         graph_mode: str = "component",
         hetero_layers: int = 2,
+        hetero_structural_pools: bool = False,
     ):
         super().__init__()
         self.graph_mode = str(graph_mode or "component")
@@ -69,6 +70,7 @@ class MultiTaskPlacementGNN(nn.Module):
                 hidden_dim=hidden_dim,
                 num_layers=hetero_layers,
                 dropout=dropout,
+                include_structural_pools=hetero_structural_pools,
             )
         else:
             self.encoder = RouteAwareGNNEncoder(
@@ -116,6 +118,11 @@ def make_parser() -> argparse.ArgumentParser:
         help="component uses node_features.npy; hetero uses hetero_graphs.pt.",
     )
     p.add_argument("--hetero-layers", type=int, default=2)
+    p.add_argument(
+        "--hetero-structural-pools",
+        action="store_true",
+        help="Append placed-component and region-risk pooled embeddings for hetero graph encoder.",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument(
         "--target-weights",
@@ -680,6 +687,7 @@ def main() -> None:
         target_count=len(target_names),
         graph_mode=args.graph_mode,
         hetero_layers=args.hetero_layers,
+        hetero_structural_pools=args.hetero_structural_pools,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
@@ -784,6 +792,7 @@ def main() -> None:
             "heads": args.heads,
             "dropout": args.dropout,
             "hetero_layers": args.hetero_layers,
+            "hetero_structural_pools": bool(args.hetero_structural_pools),
             "grad_clip": args.grad_clip,
             "rank_loss_weight": args.rank_loss_weight,
             "rank_min_gap": args.rank_min_gap,

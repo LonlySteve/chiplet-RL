@@ -195,12 +195,19 @@ class PhysicalHeteroGNNEncoder(nn.Module):
         num_layers: int = 2,
         dropout: float = 0.15,
         pool_node_types: tuple[str, ...] = ("component", "pad", "net", "region", "keepout"),
+        include_structural_pools: bool = False,
     ):
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.dropout = float(dropout)
         self.pool_node_types = tuple(pool_node_types)
-        self.embedding_dim = int(hidden_dim) * 2 * len(self.pool_node_types)
+        self.include_structural_pools = bool(include_structural_pools)
+        self.layout_embedding_dim = int(hidden_dim) * 2 * len(self.pool_node_types)
+        self.component_embedding_dim = int(hidden_dim) * 2
+        self.region_risk_embedding_dim = int(hidden_dim) * 2
+        self.embedding_dim = self.layout_embedding_dim
+        if self.include_structural_pools:
+            self.embedding_dim += self.component_embedding_dim + self.region_risk_embedding_dim
 
         self.proj = nn.ModuleDict({
             node_type: PygLinear(-1, hidden_dim)
@@ -225,14 +232,60 @@ class PhysicalHeteroGNNEncoder(nn.Module):
             batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
         return torch.cat([global_mean_pool(x, batch), global_max_pool(x, batch)], dim=1)
 
+    def _weighted_pool_type(
+        self,
+        x: torch.Tensor,
+        batch: torch.Tensor | None,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        if x.numel() == 0:
+            return x.new_zeros((1, self.hidden_dim * 2))
+        if batch is None:
+            batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
+        weights = weights.to(device=x.device, dtype=x.dtype).view(-1, 1).clamp_min(0.0)
+        batch_size = int(batch.max().item()) + 1 if batch.numel() else 1
+        weighted_sum = x.new_zeros((batch_size, x.size(1)))
+        weight_sum = x.new_zeros((batch_size, 1))
+        weighted_sum.index_add_(0, batch, x * weights)
+        weight_sum.index_add_(0, batch, weights)
+        weighted_mean = weighted_sum / weight_sum.clamp_min(1e-6)
+        weighted_max = global_max_pool(x * weights, batch)
+        if weighted_max.shape[0] < batch_size:
+            pad = x.new_zeros((batch_size - weighted_max.shape[0], weighted_max.shape[1]))
+            weighted_max = torch.cat([weighted_max, pad], dim=0)
+        return torch.cat([weighted_mean, weighted_max], dim=1)
+
+    def _component_active_weights(self, raw_component_x: torch.Tensor) -> torch.Tensor:
+        if raw_component_x.numel() == 0:
+            return raw_component_x.new_zeros((0,))
+        return (raw_component_x[:, :2].abs().sum(dim=1) > 1e-8).to(raw_component_x.dtype)
+
+    def _region_risk_weights(self, raw_region_x: torch.Tensor) -> torch.Tensor:
+        if raw_region_x.numel() == 0:
+            return raw_region_x.new_zeros((0,))
+        keepout = raw_region_x[:, 3] if raw_region_x.shape[1] > 3 else raw_region_x.new_zeros(raw_region_x.shape[0])
+        density = raw_region_x[:, 4] if raw_region_x.shape[1] > 4 else raw_region_x.new_zeros(raw_region_x.shape[0])
+        capacity = raw_region_x[:, 5] if raw_region_x.shape[1] > 5 else raw_region_x.new_ones(raw_region_x.shape[0])
+        demand = raw_region_x[:, 6] if raw_region_x.shape[1] > 6 else raw_region_x.new_zeros(raw_region_x.shape[0])
+        overflow = raw_region_x[:, 7] if raw_region_x.shape[1] > 7 else raw_region_x.new_zeros(raw_region_x.shape[0])
+        overflow_max = raw_region_x[:, 8] if raw_region_x.shape[1] > 8 else overflow
+        pressure = torch.clamp(demand - capacity, min=0.0)
+        return torch.clamp(overflow + overflow_max + 0.25 * pressure + 0.10 * density + 0.10 * keepout, min=0.0)
+
     def encode_dict(
         self,
         x_dict: dict[str, torch.Tensor],
         edge_index_dict: dict[tuple[str, str, str], torch.Tensor],
         batch_dict: dict[str, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
+        return_parts: bool = False,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         """Encode pre-built hetero graph dictionaries without constructing HeteroData."""
         batch_dict = batch_dict or {}
+        raw_x_dict = {
+            node_type: x.float()
+            for node_type, x in x_dict.items()
+            if node_type in self.NODE_TYPES
+        }
         x_dict = {
             node_type: F.relu(self.proj[node_type](x.float()))
             for node_type, x in x_dict.items()
@@ -276,7 +329,38 @@ class PhysicalHeteroGNNEncoder(nn.Module):
                 normalized.append(part.expand(batch_size, -1))
             else:
                 raise ValueError("Inconsistent hetero batch sizes across node types.")
-        return torch.cat(normalized, dim=1)
+        layout_embedding = torch.cat(normalized, dim=1)
+
+        component_embedding = layout_embedding.new_zeros((batch_size, self.component_embedding_dim))
+        region_risk_embedding = layout_embedding.new_zeros((batch_size, self.region_risk_embedding_dim))
+        if self.include_structural_pools or return_parts:
+            if "component" in x_dict:
+                component_weights = self._component_active_weights(raw_x_dict["component"])
+                component_embedding = self._weighted_pool_type(
+                    x_dict["component"],
+                    batch_dict.get("component"),
+                    component_weights,
+                )
+            if "region" in x_dict:
+                region_weights = self._region_risk_weights(raw_x_dict["region"])
+                region_risk_embedding = self._weighted_pool_type(
+                    x_dict["region"],
+                    batch_dict.get("region"),
+                    region_weights,
+                )
+
+        if self.include_structural_pools:
+            embedding = torch.cat([layout_embedding, component_embedding, region_risk_embedding], dim=1)
+        else:
+            embedding = layout_embedding
+        if return_parts:
+            return {
+                "embedding": embedding,
+                "layout_embedding": layout_embedding,
+                "component_embedding": component_embedding,
+                "region_risk_embedding": region_risk_embedding,
+            }
+        return embedding
 
     def encode(self, data) -> torch.Tensor:
         x_dict = {}

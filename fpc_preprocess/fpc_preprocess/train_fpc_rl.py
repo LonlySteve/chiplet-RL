@@ -196,10 +196,15 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
                  gat_weights_path=None, gat_variant="legacy",
                  gat_hidden_dim=64,
                  gat_hetero_layers=2,
+                 gat_hetero_structural_pools=False,
                  enable_gat=True, data_dir=None):
         super().__init__(observation_space, features_dim)
 
         self.gat_variant = str(gat_variant or "legacy").strip().lower()
+        self.is_physical_hetero = self.gat_variant in {"physical_hetero", "physical_hetero_v2"}
+        self.gat_hetero_structural_pools = bool(
+            gat_hetero_structural_pools or self.gat_variant == "physical_hetero_v2"
+        )
         self.use_gat = bool(enable_gat)
 
         self.cnn = nn.Sequential(
@@ -219,25 +224,26 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
                     num_heads=4,
                     dropout=0.15,
                 )
-            elif self.gat_variant == "physical_hetero":
+            elif self.is_physical_hetero:
                 if HeteroData is None:
                     raise ImportError("physical_hetero GAT requires torch_geometric.")
                 self.gat = PhysicalHeteroGNNEncoder(
                     hidden_dim=int(gat_hidden_dim),
                     num_layers=int(gat_hetero_layers),
                     dropout=0.15,
+                    include_structural_pools=self.gat_hetero_structural_pools,
                 )
             else:
                 self.gat = GNNEncoder(input_dim=6, hidden_dim=64, embedding_dim=128, num_heads=4)
             self._init_graph_data_v2(data_dir or str(Path(__file__).parent))
-            if self.gat_variant == "physical_hetero":
+            if self.is_physical_hetero:
                 self._initialize_physical_hetero_encoder()
             gat_dim = int(getattr(self.gat, "embedding_dim", 128))
             self.gat_frozen = False
 
             if gat_weights_path and Path(gat_weights_path).exists():
                 state = torch.load(gat_weights_path, map_location="cpu", weights_only=True)
-                strict = self.gat_variant not in {"route_v2", "physical_hetero"}
+                strict = self.gat_variant not in {"route_v2", "physical_hetero", "physical_hetero_v2"}
                 incompatible = self.gat.load_state_dict(state, strict=strict)
                 self.gat.eval()
                 for p in self.gat.parameters():
@@ -281,7 +287,7 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         names = list(comp_data.keys())
         n2i = {n: i for i, n in enumerate(names)}
 
-        if self.gat_variant == "physical_hetero":
+        if self.is_physical_hetero:
             self._init_physical_hetero_graph(names)
             return
 
@@ -311,10 +317,11 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         return "edge_" + "__".join(edge_type)
 
     def _gat_graph_label(self):
-        if self.gat_variant == "physical_hetero":
+        if self.is_physical_hetero:
             return (
                 f"components={self.num_components_static}, pads={self.num_pads_static}, "
-                f"nets={self.num_nets_static}, regions={self.num_regions_static}"
+                f"nets={self.num_nets_static}, regions={self.num_regions_static}, "
+                f"structural_pools={self.gat_hetero_structural_pools}"
             )
         return f"edges={self.edge_index.shape[1]}"
 
@@ -677,7 +684,7 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         B, N, _ = positions.shape
         device = positions.device
 
-        if self.gat_variant == "physical_hetero":
+        if self.is_physical_hetero:
             return self._gat_forward_physical_hetero(observations, positions)
 
         static = self.static_feats.unsqueeze(0).expand(B, -1, -1)
@@ -1496,6 +1503,7 @@ def train(args):
             gat_variant=args.gat_variant,
             gat_hidden_dim=args.gat_hidden_dim,
             gat_hetero_layers=args.gat_hetero_layers,
+            gat_hetero_structural_pools=args.gat_hetero_structural_pools,
             enable_gat=not args.disable_gat,
             data_dir=data_dir,
         ),
@@ -1927,11 +1935,16 @@ if __name__ == "__main__":
         "--gat-variant",
         type=str,
         default="legacy",
-        choices=["legacy", "route_v2", "physical_hetero"],
+        choices=["legacy", "route_v2", "physical_hetero", "physical_hetero_v2"],
         help="Which pretrained encoder family to use.",
     )
     t.add_argument("--gat-hidden-dim", type=int, default=64, help="Hidden dimension for route_v2/physical_hetero GAT encoders.")
     t.add_argument("--gat-hetero-layers", type=int, default=2, help="Message-passing layers for physical_hetero GAT encoders.")
+    t.add_argument(
+        "--gat-hetero-structural-pools",
+        action="store_true",
+        help="For physical_hetero, append placed-component and region-risk pooled embeddings. Implied by physical_hetero_v2.",
+    )
     t.add_argument("--gat-weights-path", type=str, default="", help="Optional pretrained GAT/route backbone weights. Empty uses random init unless legacy default exists.")
     t.add_argument("--disable-gat", action="store_true", help="Disable the GAT branch entirely.")
     t.add_argument("--freeze-gat", action="store_true", help="Keep a loaded GAT branch frozen for the entire run.")
