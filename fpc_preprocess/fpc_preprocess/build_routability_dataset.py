@@ -10,7 +10,14 @@ from pathlib import Path
 
 import numpy as np
 
-from routability_metrics import ROUTE_SCORE_WEIGHTS, build_component_net_metadata, finalize_route_scores, score_layout_routability
+from routability_metrics import (
+    ROUTE_RAW_METRIC_FIELDS,
+    ROUTE_SCORE_WEIGHTS,
+    build_component_net_metadata,
+    finalize_route_scores,
+    load_route_reference,
+    score_layout_routability,
+)
 from stress_pipeline_common import read_jsonl, utc_now, write_csv, write_json
 
 
@@ -54,6 +61,14 @@ def make_parser() -> argparse.ArgumentParser:
         "--allow-invalid",
         action="store_true",
         help="Keep illegal layouts in the dataset. Default is legal-only.",
+    )
+    p.add_argument(
+        "--route-reference-csv",
+        default="",
+        help=(
+            "Optional frozen sample_index.csv used as the percentile reference. "
+            "Default: use the primary grouped train split only."
+        ),
     )
     p.add_argument(
         "--emit-hetero-graph",
@@ -226,6 +241,8 @@ def main() -> None:
                 "invalid_mask_count": int(result["invalid_mask_count"]),
                 "placed_component_count": int(result["placed_component_count"]),
                 "missing_component_count": int(result["missing_component_count"]),
+                "extra_component_count": int(result.get("extra_component_count", 0)),
+                "duplicate_component_count": int(result.get("duplicate_component_count", 0)),
                 "overflow_sum": f"{result['overflow_sum']:.6f}",
                 "overflow_p95": f"{result['overflow_p95']:.6f}",
                 "overflow_p99": f"{result['overflow_p99']:.6f}",
@@ -254,10 +271,6 @@ def main() -> None:
             "Use --allow-invalid only for auditing old invalid layout libraries."
         )
 
-    finalize_route_scores(csv_rows)
-    targets = np.asarray([[float(row["route_score"])] for row in csv_rows], dtype=np.float32)
-    node_features = np.asarray(node_feature_rows, dtype=np.float32)
-    sample_weight = np.ones((targets.shape[0],), dtype=np.float32)
     split_seeds = [args.split_seed, *args.extra_split_seed]
     split_seeds = list(dict.fromkeys(int(seed) for seed in split_seeds))
     splits = {}
@@ -272,6 +285,38 @@ def main() -> None:
                 min_test_groups=args.min_test_groups,
             )
         )
+    primary_split_key = f"split_layout_grouped_seed{split_seeds[0]}"
+    primary_split = splits[primary_split_key]
+    route_reference_summary: dict[str, object]
+    reference_indices: list[int] = []
+    if args.route_reference_csv:
+        route_reference = load_route_reference(args.route_reference_csv)
+        finalize_route_scores(csv_rows, route_reference=route_reference)
+        route_reference_summary = {
+            "mode": "frozen_csv",
+            "path": str(Path(args.route_reference_csv)),
+            "field_counts": {field: int(values.size) for field, values in route_reference.items()},
+        }
+    else:
+        reference_indices = [int(idx) for idx in primary_split["train"]]
+        if not reference_indices:
+            raise RuntimeError(f"Primary split has no train samples: {primary_split_key}")
+        finalize_route_scores(csv_rows, reference_indices=reference_indices)
+        route_reference_summary = {
+            "mode": "primary_train_split",
+            "split_key": primary_split_key,
+            "train_sample_count": int(len(reference_indices)),
+            "path": "route_score_reference.csv",
+        }
+        if len(split_seeds) > 1:
+            route_reference_summary["extra_split_note"] = (
+                "route_score percentiles use the primary split train reference. "
+                "Use --route-reference-csv for split-independent frozen references."
+            )
+
+    targets = np.asarray([[float(row["route_score"])] for row in csv_rows], dtype=np.float32)
+    node_features = np.asarray(node_feature_rows, dtype=np.float32)
+    sample_weight = np.ones((targets.shape[0],), dtype=np.float32)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -302,6 +347,8 @@ def main() -> None:
             "invalid_mask_count",
             "placed_component_count",
             "missing_component_count",
+            "extra_component_count",
+            "duplicate_component_count",
             "overflow_sum",
             "overflow_p95",
             "overflow_p99",
@@ -332,8 +379,15 @@ def main() -> None:
         ],
         csv_rows,
     )
+    if reference_indices:
+        reference_fields = ["sample_id", "layout_id", "group_id", *ROUTE_RAW_METRIC_FIELDS]
+        write_csv(
+            out_dir / "route_score_reference.csv",
+            reference_fields,
+            [{field: csv_rows[idx].get(field, "") for field in reference_fields} for idx in reference_indices],
+        )
     write_json(out_dir / "splits.json", splits)
-    write_json(out_dir / "route_score_config.json", {"weights": ROUTE_SCORE_WEIGHTS})
+    write_json(out_dir / "route_score_config.json", {"weights": ROUTE_SCORE_WEIGHTS, "reference": route_reference_summary})
     write_json(
         out_dir / "manifest.json",
         {
@@ -382,6 +436,8 @@ def main() -> None:
                 "invalid_mask_count",
                 "placed_component_count",
                 "missing_component_count",
+                "extra_component_count",
+                "duplicate_component_count",
             ],
             "proxy_variant": "hw_v24_route_score_v4_pinaware_physical_footprint",
             "footprint_source": "design_rule_graph body/copper/pad/keepout bbox plus clearance",
@@ -392,6 +448,7 @@ def main() -> None:
                 PIPELINE_ROOT / "analysis" / "hw_v24_routing_rules" / "HW_V2.4_summary.json"
             ),
             "route_score_formula": "0.45*congestion_overflow_pct + 0.15*capacity_deficit_pct + 0.25*escape_penalty_pct + 0.15*bad_tail_score_pct",
+            "route_score_reference": route_reference_summary,
             "hetero_graphs": {
                 "enabled": bool(args.emit_hetero_graph),
                 "path": "hetero_graphs.pt" if args.emit_hetero_graph else "",

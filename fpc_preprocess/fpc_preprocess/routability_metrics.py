@@ -436,7 +436,21 @@ def audit_layout_legality(layout: dict) -> dict:
     keepout_mask = build_keepout_mask_for_grid(grid_size)
     valid_mask = ((board_mask > 0.5) & (keepout_mask <= 0.5)).astype(np.float32)
     mm_per_cell = _layout_mm_per_cell(layout, grid_size, board_meta)
-    comp_rows = {comp.get("refdes", ""): comp for comp in layout.get("components", [])}
+    raw_components = layout.get("components", []) or []
+    component_name_set = set(component_names)
+    refdes_counts: dict[str, int] = {}
+    comp_rows: dict[str, dict] = {}
+    for comp in raw_components:
+        refdes = str(comp.get("refdes", "") or "")
+        refdes_counts[refdes] = refdes_counts.get(refdes, 0) + 1
+        if refdes and refdes not in comp_rows:
+            comp_rows[refdes] = comp
+    duplicate_component_count = sum(max(0, count - 1) for count in refdes_counts.values())
+    extra_component_count = sum(
+        count
+        for refdes, count in refdes_counts.items()
+        if not refdes or refdes not in component_name_set
+    )
     graph = load_cached_design_rule_graph()
 
     occupancy = np.zeros((grid_size, grid_size), dtype=np.int16)
@@ -481,6 +495,8 @@ def audit_layout_legality(layout: dict) -> dict:
         and oob_count == 0
         and invalid_mask_count == 0
         and overlap_cells == 0
+        and duplicate_component_count == 0
+        and extra_component_count == 0
     )
     return {
         "legal_flag": legal_flag,
@@ -489,7 +505,8 @@ def audit_layout_legality(layout: dict) -> dict:
         "invalid_mask_count": int(invalid_mask_count),
         "placed_component_count": int(placed_component_count),
         "missing_component_count": int(missing_component_count),
-        "extra_component_count": int(max(0, len(comp_rows) - len(component_names))),
+        "extra_component_count": int(extra_component_count),
+        "duplicate_component_count": int(duplicate_component_count),
     }
 
 
@@ -559,7 +576,7 @@ def _safe_percentile(values: np.ndarray, q: float) -> float:
 
 
 def percentile_rank(values: np.ndarray) -> np.ndarray:
-    """Convert lower-is-better values into percentile ranks in [0, 1]."""
+    """Convert lower-is-better values into stable percentile ranks in [0, 1]."""
     values = np.asarray(values, dtype=np.float64)
     n = values.shape[0]
     if n == 0:
@@ -567,8 +584,17 @@ def percentile_rank(values: np.ndarray) -> np.ndarray:
     if n == 1:
         return np.zeros((1,), dtype=np.float32)
     order = np.argsort(values, kind="mergesort")
+    sorted_values = values[order]
+    sorted_ranks = np.empty(n, dtype=np.float64)
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and sorted_values[end] == sorted_values[start]:
+            end += 1
+        sorted_ranks[start:end] = 0.5 * float(start + end - 1)
+        start = end
     ranks = np.empty(n, dtype=np.float64)
-    ranks[order] = np.arange(n, dtype=np.float64)
+    ranks[order] = sorted_ranks
     return (ranks / float(n - 1)).astype(np.float32)
 
 
@@ -576,14 +602,42 @@ def _reference_percentile(sorted_values: np.ndarray, value: float) -> float:
     """Map a raw metric to a fixed empirical percentile in [0, 1]."""
     if sorted_values.size == 0:
         return 0.0
-    idx = np.searchsorted(sorted_values, float(value), side="right")
+    if sorted_values.size == 1:
+        return 0.0
+    left = int(np.searchsorted(sorted_values, float(value), side="left"))
+    right = int(np.searchsorted(sorted_values, float(value), side="right"))
+    idx = 0.5 * float(left + right - 1) if right > left else float(left)
     denom = max(int(sorted_values.size) - 1, 1)
     return float(np.clip(idx / denom, 0.0, 1.0))
+
+
+def build_route_reference(
+    rows: list[dict],
+    field_names: list[str] | None = None,
+    row_indices: list[int] | None = None,
+) -> dict[str, np.ndarray]:
+    """Build sorted raw-metric reference arrays from selected dataset rows."""
+    fields = field_names or ROUTE_RAW_METRIC_FIELDS
+    indices = row_indices if row_indices is not None else list(range(len(rows)))
+    values = {field: [] for field in fields}
+    for idx in indices:
+        row = rows[idx]
+        for field in fields:
+            values[field].append(parse_float(row.get(field), 0.0))
+    return {
+        field: np.sort(np.asarray(field_values, dtype=np.float64))
+        for field, field_values in values.items()
+        if field_values
+    }
 
 
 def load_route_reference(reference_csv: str | Path) -> dict[str, np.ndarray]:
     """Load fixed empirical distributions from a routability dataset CSV."""
     path = Path(reference_csv)
+    if path.name == "sample_index.csv":
+        sibling_reference = path.with_name("route_score_reference.csv")
+        if sibling_reference.exists():
+            path = sibling_reference
     values = {field: [] for field in ROUTE_RAW_METRIC_FIELDS}
     with path.open("r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
@@ -596,7 +650,7 @@ def load_route_reference(reference_csv: str | Path) -> dict[str, np.ndarray]:
                 except ValueError:
                     continue
     return {
-        field: np.sort(np.asarray(field_values, dtype=np.float32))
+        field: np.sort(np.asarray(field_values, dtype=np.float64))
         for field, field_values in values.items()
         if field_values
     }
@@ -633,8 +687,13 @@ def apply_reference_route_score(row: dict, route_reference: dict[str, np.ndarray
     return row
 
 
-def finalize_route_scores(rows: list[dict]) -> list[dict]:
-    """Add percentile-normalized route scores in-place."""
+def finalize_route_scores(
+    rows: list[dict],
+    reference_rows: list[dict] | None = None,
+    reference_indices: list[int] | None = None,
+    route_reference: dict[str, np.ndarray] | None = None,
+) -> list[dict]:
+    """Add fixed-reference percentile-normalized route scores in-place."""
     if not rows:
         return rows
 
@@ -645,20 +704,13 @@ def finalize_route_scores(rows: list[dict]) -> list[dict]:
         "overflow_max",
         "escape_penalty",
     ]
-    percentiles = {
-        field: percentile_rank(np.asarray([parse_float(row.get(field), 0.0) for row in rows], dtype=np.float64))
-        for field in field_names
-    }
-    for i, row in enumerate(rows):
-        route_score = 0.0
-        for field in field_names:
-            pct_name = f"{field}_percentile"
-            row[pct_name] = float(percentiles[field][i])
-        weights = ROUTE_SCORE_WEIGHTS_V3 if use_v3 else ROUTE_SCORE_WEIGHTS_V2
-        for field, weight in weights.items():
-            route_score += weight * row.get(field, 0.0)
-        row["route_score"] = float(route_score)
-        row["route_score_version"] = "v3" if use_v3 else "v2"
+    if route_reference is None:
+        if reference_indices is not None:
+            route_reference = build_route_reference(rows, field_names=field_names, row_indices=reference_indices)
+        else:
+            route_reference = build_route_reference(reference_rows or rows, field_names=field_names)
+    for row in rows:
+        apply_reference_route_score(row, route_reference)
     return rows
 
 
@@ -997,6 +1049,7 @@ def score_layout_routability(layout: dict, include_graph_context: bool = False) 
         "placed_component_count": int(legal_metrics["placed_component_count"]),
         "missing_component_count": int(legal_metrics["missing_component_count"]),
         "extra_component_count": int(legal_metrics["extra_component_count"]),
+        "duplicate_component_count": int(legal_metrics["duplicate_component_count"]),
         "mean_pad_count": float(np.mean([meta.get("pad_count", 0.0) for meta in component_route_meta.values()])) if component_route_meta else 0.0,
         "mean_escape_pressure": float(np.mean([meta.get("escape_pressure", 0.0) for meta in component_route_meta.values()])) if component_route_meta else 0.0,
     }

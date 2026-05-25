@@ -14,6 +14,7 @@ import sys
 import json
 import argparse
 import csv
+import hashlib
 from datetime import datetime
 from pathlib import Path
 
@@ -327,6 +328,8 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         self.num_pads_static = int(graph["pad_static_features"].shape[0])
         self.num_nets_static = int(graph["net_static_features"].shape[0])
         self.num_regions_static = int(self.physical_region_grid * self.physical_region_grid)
+        self._node_batch_cache = {}
+        self._expanded_edge_cache = {}
         self.register_buffer(
             "static_feats",
             torch.tensor(graph["component_static_features"], dtype=torch.float32),
@@ -351,10 +354,41 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
             "keepout_static_feats",
             torch.tensor(graph["keepout_features"], dtype=torch.float32),
         )
+        board_x, board_y = self.physical_board_size_mm
+        board_scale = max(float(board_x), float(board_y))
+        pad_static = np.asarray(graph["pad_static_features"], dtype=np.float32)
+        if pad_static.size:
+            pad_offsets = np.stack(
+                [
+                    pad_static[:, 0] * board_scale / max(float(board_x), 1e-6),
+                    pad_static[:, 1] * board_scale / max(float(board_y), 1e-6),
+                ],
+                axis=1,
+            ).astype(np.float32)
+        else:
+            pad_offsets = np.zeros((0, 2), dtype=np.float32)
+        self.register_buffer("pad_norm_offsets", torch.tensor(pad_offsets, dtype=torch.float32))
+        region_ids = torch.arange(self.num_regions_static, dtype=torch.long)
+        self.register_buffer("region_rows_flat", torch.div(region_ids, self.physical_region_grid, rounding_mode="floor"))
+        self.register_buffer("region_cols_flat", region_ids % self.physical_region_grid)
         self.net_to_pad_indices = [
             torch.tensor(indices, dtype=torch.long)
             for indices in graph["net_to_pad_indices"]
         ]
+        max_net_pads = max((int(indices.numel()) for indices in self.net_to_pad_indices), default=0)
+        if max_net_pads > 0:
+            net_pad_index = torch.zeros((self.num_nets_static, max_net_pads), dtype=torch.long)
+            net_pad_mask = torch.zeros((self.num_nets_static, max_net_pads), dtype=torch.bool)
+            for net_idx, indices in enumerate(self.net_to_pad_indices):
+                count = int(indices.numel())
+                if count > 0:
+                    net_pad_index[net_idx, :count] = indices
+                    net_pad_mask[net_idx, :count] = True
+        else:
+            net_pad_index = torch.zeros((self.num_nets_static, 0), dtype=torch.long)
+            net_pad_mask = torch.zeros((self.num_nets_static, 0), dtype=torch.bool)
+        self.register_buffer("net_pad_index", net_pad_index)
+        self.register_buffer("net_pad_mask", net_pad_mask)
         self.hetero_static_edge_types = []
         for edge_type, pairs in graph["edge_index"].items():
             buffer_name = self._edge_buffer_name(edge_type)
@@ -374,17 +408,19 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         row = torch.clamp(torch.round(y * G - 0.5).long(), 0, G - 1)
         batch = torch.arange(B, device=positions.device).view(B, 1).expand_as(row)
         sampled = map_tensor[batch, 0, row, col]
-        placed_mask = (positions.abs().sum(dim=-1) > 1e-8).float()
+        placed_mask = self._placed_mask(positions).float()
         return sampled * placed_mask
 
     def _build_component_route_features(self, observations, positions):
         static = self.static_feats.unsqueeze(0).expand(positions.shape[0], -1, -1)
+        placed = self._placed_mask(positions).unsqueeze(-1)
+        masked_positions = torch.where(placed, positions, torch.zeros_like(positions))
         boundary_vals = self._sample_map_at_positions(observations["boundary_dist"], positions).unsqueeze(-1)
         density_max = F.max_pool2d(observations["density_map"], kernel_size=5, stride=1, padding=2)
         density_vals = self._sample_map_at_positions(density_max, positions).unsqueeze(-1)
         return torch.cat(
             [
-                positions,
+                masked_positions,
                 static[..., :4],
                 boundary_vals,
                 density_vals,
@@ -396,20 +432,36 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
     def _expand_edge_index(self, base_edge, src_count, dst_count, batch_size, device):
         if base_edge.numel() == 0 or src_count == 0 or dst_count == 0:
             return torch.empty((2, 0), dtype=torch.long, device=device)
+        cache_key = (int(base_edge.data_ptr()), int(batch_size), str(device))
+        cached = self._expanded_edge_cache.get(cache_key)
+        if cached is not None:
+            return cached
         base_edge = base_edge.to(device)
         src_offsets = torch.arange(batch_size, device=device).view(-1, 1) * int(src_count)
         dst_offsets = torch.arange(batch_size, device=device).view(-1, 1) * int(dst_count)
         src = base_edge[0].view(1, -1) + src_offsets
         dst = base_edge[1].view(1, -1) + dst_offsets
-        return torch.stack([src.reshape(-1), dst.reshape(-1)], dim=0)
+        expanded = torch.stack([src.reshape(-1), dst.reshape(-1)], dim=0)
+        self._expanded_edge_cache[cache_key] = expanded
+        return expanded
 
     def _node_batch(self, batch_size, node_count, device):
-        return torch.arange(batch_size, device=device).repeat_interleave(int(node_count))
+        cache_key = (int(batch_size), int(node_count), str(device))
+        cached = self._node_batch_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        batch = torch.arange(batch_size, device=device).repeat_interleave(int(node_count))
+        self._node_batch_cache[cache_key] = batch
+        return batch
 
-    def _make_dynamic_pad_region_edges(self, pad_xy, region_grid):
+    @staticmethod
+    def _placed_mask(positions):
+        return positions.abs().sum(dim=-1) > 1e-8
+
+    def _make_dynamic_pad_region_edges(self, pad_xy, pad_placed, region_grid):
         B, P, _ = pad_xy.shape
         device = pad_xy.device
-        if P == 0:
+        if P == 0 or not torch.any(pad_placed):
             return torch.empty((2, 0), dtype=torch.long, device=device)
         col = torch.clamp(torch.floor(pad_xy[..., 0] * region_grid).long(), 0, region_grid - 1)
         row = torch.clamp(torch.floor(pad_xy[..., 1] * region_grid).long(), 0, region_grid - 1)
@@ -417,7 +469,7 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         src = torch.arange(P, device=device).view(1, -1).expand(B, -1)
         src = src + torch.arange(B, device=device).view(-1, 1) * P
         dst = region_id + torch.arange(B, device=device).view(-1, 1) * (region_grid * region_grid)
-        return torch.stack([src.reshape(-1), dst.reshape(-1)], dim=0)
+        return torch.stack([src[pad_placed], dst[pad_placed]], dim=0)
 
     def _make_dynamic_component_region_edges(self, positions, region_grid):
         B, N, _ = positions.shape
@@ -428,43 +480,72 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         src = torch.arange(N, device=device).view(1, -1).expand(B, -1)
         src = src + torch.arange(B, device=device).view(-1, 1) * N
         dst = region_id + torch.arange(B, device=device).view(-1, 1) * (region_grid * region_grid)
-        placed = (positions.abs().sum(dim=-1) > 1e-8)
+        placed = self._placed_mask(positions)
         if not torch.any(placed):
             return torch.empty((2, 0), dtype=torch.long, device=device)
         return torch.stack([src[placed], dst[placed]], dim=0)
 
     def _make_dynamic_net_region_edges(self, pad_xy, pad_placed):
-        B, P, _ = pad_xy.shape
+        B, _, _ = pad_xy.shape
         device = pad_xy.device
         R = int(self.physical_region_grid)
-        edges = []
-        for b in range(B):
-            batch_region_offset = b * R * R
-            batch_net_offset = b * self.num_nets_static
-            for net_idx, pad_indices_cpu in enumerate(self.net_to_pad_indices):
-                if pad_indices_cpu.numel() == 0:
-                    continue
-                pad_indices = pad_indices_cpu.to(device)
-                valid = pad_placed[b, pad_indices]
-                if not torch.any(valid):
-                    continue
-                xy = pad_xy[b, pad_indices[valid]]
-                cols = torch.clamp(torch.floor(xy[:, 0] * R).long(), 0, R - 1)
-                rows = torch.clamp(torch.floor(xy[:, 1] * R).long(), 0, R - 1)
-                r0 = int(rows.min().item())
-                r1 = int(rows.max().item())
-                c0 = int(cols.min().item())
-                c1 = int(cols.max().item())
-                for rr in range(r0, r1 + 1):
-                    for cc in range(c0, c1 + 1):
-                        edges.append((batch_net_offset + net_idx, batch_region_offset + rr * R + cc))
-        if not edges:
+        if self.net_pad_index.shape[1] == 0:
             return torch.empty((2, 0), dtype=torch.long, device=device)
-        return torch.tensor(edges, dtype=torch.long, device=device).t().contiguous()
+        net_pad_index = self.net_pad_index.to(device)
+        net_pad_mask = self.net_pad_mask.to(device)
+        net_pad_xy = pad_xy[:, net_pad_index, :]
+        net_pad_valid = pad_placed[:, net_pad_index] & net_pad_mask.unsqueeze(0)
+        valid_net = net_pad_valid.sum(dim=-1) >= 2
+        if not torch.any(valid_net):
+            return torch.empty((2, 0), dtype=torch.long, device=device)
 
-    def _make_physical_hetero_batch(self, observations, positions):
-        if HeteroData is None:
-            raise ImportError("physical_hetero GAT requires torch_geometric.")
+        pad_cols = torch.clamp(torch.floor(net_pad_xy[..., 0] * R).long(), 0, R - 1)
+        pad_rows = torch.clamp(torch.floor(net_pad_xy[..., 1] * R).long(), 0, R - 1)
+        high = R
+        low = -1
+        row_min = torch.where(net_pad_valid, pad_rows, torch.full_like(pad_rows, high)).amin(dim=-1)
+        row_max = torch.where(net_pad_valid, pad_rows, torch.full_like(pad_rows, low)).amax(dim=-1)
+        col_min = torch.where(net_pad_valid, pad_cols, torch.full_like(pad_cols, high)).amin(dim=-1)
+        col_max = torch.where(net_pad_valid, pad_cols, torch.full_like(pad_cols, low)).amax(dim=-1)
+
+        region_rows = self.region_rows_flat.to(device).view(1, 1, -1)
+        region_cols = self.region_cols_flat.to(device).view(1, 1, -1)
+        inside = (
+            valid_net.unsqueeze(-1)
+            & (region_rows >= row_min.unsqueeze(-1))
+            & (region_rows <= row_max.unsqueeze(-1))
+            & (region_cols >= col_min.unsqueeze(-1))
+            & (region_cols <= col_max.unsqueeze(-1))
+        )
+        batch_idx, net_idx, region_idx = inside.nonzero(as_tuple=True)
+        src = batch_idx * int(self.num_nets_static) + net_idx
+        dst = batch_idx * int(self.num_regions_static) + region_idx
+        return torch.stack([src, dst], dim=0)
+
+    def _update_net_dynamic_features(self, net_x, pad_xy, pad_placed):
+        if self.net_pad_index.shape[1] == 0:
+            return net_x
+        device = pad_xy.device
+        net_pad_index = self.net_pad_index.to(device)
+        net_pad_mask = self.net_pad_mask.to(device)
+        net_pad_xy = pad_xy[:, net_pad_index, :]
+        net_pad_valid = pad_placed[:, net_pad_index] & net_pad_mask.unsqueeze(0)
+        valid_net = net_pad_valid.sum(dim=-1) >= 2
+        if not torch.any(valid_net):
+            net_x[..., 2:4] = 0.0
+            return net_x
+
+        pos_inf = torch.full_like(net_pad_xy, float("inf"))
+        neg_inf = torch.full_like(net_pad_xy, float("-inf"))
+        valid_xy = net_pad_valid.unsqueeze(-1)
+        xy_min = torch.where(valid_xy, net_pad_xy, pos_inf).amin(dim=2)
+        xy_max = torch.where(valid_xy, net_pad_xy, neg_inf).amax(dim=2)
+        span = torch.where(valid_net.unsqueeze(-1), xy_max - xy_min, torch.zeros_like(xy_max))
+        net_x[..., 2] = span[..., 0] + span[..., 1]
+        net_x[..., 3] = span[..., 0] * span[..., 1]
+        return net_x
+
+    def _make_physical_hetero_dicts(self, observations, positions):
         B, N, _ = positions.shape
         device = positions.device
         R = int(self.physical_region_grid)
@@ -472,54 +553,34 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         P = int(self.num_pads_static)
         M = int(self.num_nets_static)
 
-        data = HeteroData()
+        x_dict = {}
+        batch_dict = {}
+        edge_index_dict = {}
         component_x = self._build_component_route_features(observations, positions)
-        data["component"].x = component_x.reshape(B * N, -1)
-        data["component"].batch = self._node_batch(B, N, device)
+        x_dict["component"] = component_x.reshape(B * N, -1)
+        batch_dict["component"] = self._node_batch(B, N, device)
+        component_placed = self._placed_mask(positions)
 
         if P > 0:
             pad_component_idx = self.pad_component_idx.to(device)
             pad_component_pos = positions[:, pad_component_idx, :]
-            board_x, board_y = self.physical_board_size_mm
-            local_dx = self.pad_static_feats[:, 0].to(device) * max(float(board_x), float(board_y))
-            local_dy = self.pad_static_feats[:, 1].to(device) * max(float(board_x), float(board_y))
-            pad_offsets = torch.stack(
-                [
-                    local_dx / max(float(board_x), 1e-6),
-                    local_dy / max(float(board_y), 1e-6),
-                ],
-                dim=1,
-            ).view(1, P, 2)
-            pad_xy = torch.clamp(pad_component_pos + pad_offsets, 0.0, 1.0)
-            pad_placed = (pad_component_pos.abs().sum(dim=-1) > 1e-8)
-            pad_xy = pad_xy * pad_placed.unsqueeze(-1).float()
+            pad_placed = component_placed[:, pad_component_idx]
+            pad_offsets = self.pad_norm_offsets.to(device).view(1, P, 2)
+            placed_pad_xy = torch.clamp(pad_component_pos + pad_offsets, 0.0, 1.0)
+            pad_xy = torch.where(pad_placed.unsqueeze(-1), placed_pad_xy, torch.zeros_like(placed_pad_xy))
             pad_static = self.pad_static_feats.to(device).unsqueeze(0).expand(B, -1, -1)
-            data["pad"].x = torch.cat([pad_xy, pad_static], dim=-1).reshape(B * P, -1)
-            data["pad"].batch = self._node_batch(B, P, device)
+            x_dict["pad"] = torch.cat([pad_xy, pad_static], dim=-1).reshape(B * P, -1)
+            batch_dict["pad"] = self._node_batch(B, P, device)
         else:
             pad_xy = positions.new_zeros((B, 0, 2))
             pad_placed = torch.zeros((B, 0), dtype=torch.bool, device=device)
-            data["pad"].x = positions.new_zeros((0, 10))
-            data["pad"].batch = torch.empty((0,), dtype=torch.long, device=device)
+            x_dict["pad"] = positions.new_zeros((0, 10))
+            batch_dict["pad"] = torch.empty((0,), dtype=torch.long, device=device)
 
         net_x = self.net_static_feats.to(device).unsqueeze(0).expand(B, -1, -1).clone()
-        for net_idx, pad_indices_cpu in enumerate(self.net_to_pad_indices):
-            if pad_indices_cpu.numel() == 0:
-                continue
-            pad_indices = pad_indices_cpu.to(device)
-            for b in range(B):
-                valid = pad_placed[b, pad_indices]
-                if int(valid.sum().item()) < 2:
-                    net_x[b, net_idx, 2] = 0.0
-                    net_x[b, net_idx, 3] = 0.0
-                    continue
-                xy = pad_xy[b, pad_indices[valid]]
-                span_x = xy[:, 0].max() - xy[:, 0].min()
-                span_y = xy[:, 1].max() - xy[:, 1].min()
-                net_x[b, net_idx, 2] = span_x + span_y
-                net_x[b, net_idx, 3] = span_x * span_y
-        data["net"].x = net_x.reshape(B * M, -1)
-        data["net"].batch = self._node_batch(B, M, device)
+        net_x = self._update_net_dynamic_features(net_x, pad_xy, pad_placed)
+        x_dict["net"] = net_x.reshape(B * M, -1)
+        batch_dict["net"] = self._node_batch(B, M, device)
 
         valid = F.adaptive_avg_pool2d(observations["canvas_mask"], (R, R)).reshape(B, R2, 1)
         density = F.adaptive_avg_pool2d(observations["density_map"], (R, R)).reshape(B, R2, 1)
@@ -529,7 +590,7 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         overflow = torch.clamp(demand - capacity, min=0.0)
         region_static = self.region_static_feats.to(device).unsqueeze(0).expand(B, -1, -1)
         keepout = region_static[..., 2:3]
-        data["region"].x = torch.cat(
+        x_dict["region"] = torch.cat(
             [
                 region_static[..., 0:2],
                 valid,
@@ -543,11 +604,11 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
             ],
             dim=-1,
         ).reshape(B * R2, -1)
-        data["region"].batch = self._node_batch(B, R2, device)
+        batch_dict["region"] = self._node_batch(B, R2, device)
 
         keepout_x = self.keepout_static_feats.to(device).expand(B, -1)
-        data["keepout"].x = keepout_x
-        data["keepout"].batch = torch.arange(B, device=device)
+        x_dict["keepout"] = keepout_x
+        batch_dict["keepout"] = torch.arange(B, device=device)
 
         node_counts = {
             "component": N,
@@ -558,7 +619,7 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         }
         for edge_type in self.hetero_static_edge_types:
             base = getattr(self, self._edge_buffer_name(edge_type))
-            data[edge_type].edge_index = self._expand_edge_index(
+            edge_index_dict[edge_type] = self._expand_edge_index(
                 base,
                 node_counts[edge_type[0]],
                 node_counts[edge_type[2]],
@@ -566,15 +627,27 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
                 device,
             )
 
-        pad_region = self._make_dynamic_pad_region_edges(pad_xy, R)
-        data["pad", "located_in", "region"].edge_index = pad_region
-        data["region", "rev_located_in", "pad"].edge_index = pad_region.flip(0)
+        pad_region = self._make_dynamic_pad_region_edges(pad_xy, pad_placed, R)
+        edge_index_dict["pad", "located_in", "region"] = pad_region
+        edge_index_dict["region", "rev_located_in", "pad"] = pad_region.flip(0)
         component_region = self._make_dynamic_component_region_edges(positions, R)
-        data["component", "occupies", "region"].edge_index = component_region
-        data["region", "rev_occupies", "component"].edge_index = component_region.flip(0)
+        edge_index_dict["component", "occupies", "region"] = component_region
+        edge_index_dict["region", "rev_occupies", "component"] = component_region.flip(0)
         net_region = self._make_dynamic_net_region_edges(pad_xy, pad_placed)
-        data["net", "projects_to", "region"].edge_index = net_region
-        data["region", "rev_projects_to", "net"].edge_index = net_region.flip(0)
+        edge_index_dict["net", "projects_to", "region"] = net_region
+        edge_index_dict["region", "rev_projects_to", "net"] = net_region.flip(0)
+        return x_dict, edge_index_dict, batch_dict
+
+    def _make_physical_hetero_batch(self, observations, positions):
+        if HeteroData is None:
+            raise ImportError("physical_hetero GAT requires torch_geometric.")
+        x_dict, edge_index_dict, batch_dict = self._make_physical_hetero_dicts(observations, positions)
+        data = HeteroData()
+        for node_type, x in x_dict.items():
+            data[node_type].x = x
+            data[node_type].batch = batch_dict[node_type]
+        for edge_type, edge_index in edge_index_dict.items():
+            data[edge_type].edge_index = edge_index
         return data
 
     def _initialize_physical_hetero_encoder(self):
@@ -590,14 +663,15 @@ class FPCFeatureExtractor(BaseFeaturesExtractor):
         }
         positions = torch.zeros((B, N, 2), dtype=torch.float32, device=device)
         with torch.no_grad():
-            self.gat(self._make_physical_hetero_batch(obs, positions))
+            x_dict, edge_index_dict, batch_dict = self._make_physical_hetero_dicts(obs, positions)
+            self.gat.encode_dict(x_dict, edge_index_dict, batch_dict)
 
     def _gat_forward_physical_hetero(self, observations, positions):
-        data = self._make_physical_hetero_batch(observations, positions)
+        x_dict, edge_index_dict, batch_dict = self._make_physical_hetero_dicts(observations, positions)
         if self.gat_frozen:
-            with torch.no_grad():
-                return self.gat(data)
-        return self.gat(data)
+            with torch.inference_mode():
+                return self.gat.encode_dict(x_dict, edge_index_dict, batch_dict)
+        return self.gat.encode_dict(x_dict, edge_index_dict, batch_dict)
 
     def _gat_forward_v2(self, observations, positions):
         B, N, _ = positions.shape
@@ -1141,7 +1215,7 @@ def resolve_route_reference_path(args):
     """Resolve optional direct routability probe/reference paths."""
     if not getattr(args, "enable_route_probe", False) and getattr(args, "route_reward_weight", 0.0) <= 0.0 and not getattr(args, "route_reference_csv", ""):
         return ""
-    default_path = Path(__file__).parent / "stress_pipeline_v3_reliability" / "routability_dataset_v5_legal_footprint" / "sample_index.csv"
+    default_path = Path(__file__).parent / "stress_pipeline_v3_reliability" / "routability_dataset_v6_legal_tail_hetero_trainref" / "sample_index.csv"
     return str(Path(args.route_reference_csv)) if getattr(args, "route_reference_csv", "") else str(default_path)
 
 
@@ -1601,44 +1675,68 @@ def evaluate(args):
     model = MaskablePPO.load(args.model_path, device=device)
     torch.optim.Optimizer.load_state_dict = _orig_load
 
+    def _layout_hash() -> str:
+        payload = sorted((name, int(pos[0]), int(pos[1])) for name, pos in env._placements.items())
+        text = json.dumps(payload, separators=(",", ":"))
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+    eval_modes = []
+    if args.eval_mode in {"deterministic", "both"}:
+        eval_modes.append(("deterministic", True, 1))
+    if args.eval_mode in {"stochastic", "both"}:
+        eval_modes.append(("stochastic", False, int(args.n_eval)))
+
     hpwls = []
     qualities = []
     route_scores = []
     route_bad_tails = []
     stress_scores = []
     eval_rows = []
-    for ep in range(args.n_eval):
-        obs, _ = env.reset(seed=ep)
-        done = False
-        while not done:
-            masks = env.action_masks()
-            action, _ = model.predict(obs, deterministic=True, action_masks=masks)
-            obs, reward, done, _, info = env.step(action)
-        if "hpwl" in info:
-            hpwls.append(info["hpwl"])
-            qualities.append(info.get("placement_quality"))
-            if "route_score" in info:
-                route_scores.append(info["route_score"])
-            if "route_bad_tail_score" in info:
-                route_bad_tails.append(info["route_bad_tail_score"])
-            if "stress_score_v2" in info:
-                stress_scores.append(info["stress_score_v2"])
-            msg = f"Ep {ep+1}: HPWL={info['hpwl']:.1f}, quality={info.get('placement_quality', float('nan')):.4f}"
-            if "route_score" in info:
-                msg += f", route_score={info['route_score']:.4f}"
-            if "route_bad_tail_score" in info:
-                msg += f", bad_tail={info['route_bad_tail_score']:.4f}"
-            if "risk_probe_bad_tail_pred_bounded" in info:
-                msg += f", risk_pred={info['risk_probe_bad_tail_pred_bounded']:.4f}"
-            if "stress_score_v2" in info:
-                msg += f", stress_score_v2={info['stress_score_v2']:.4f}"
-            if "stress_high_recall_score_v3hb" in info:
-                msg += f", high_recall={info['stress_high_recall_score_v3hb']:.4f}, filtered={info.get('stress_high_recall_filtered_v3hb')}"
-            if "stress_probe_error" in info:
-                msg += f", stress_probe_error={info['stress_probe_error']}"
-            print(msg)
-            eval_rows.append(
-                {
+    for eval_mode, deterministic_policy, eval_count in eval_modes:
+        for ep in range(eval_count):
+            eval_seed = int(args.eval_seed_base) + ep
+            if not deterministic_policy:
+                np.random.seed(eval_seed)
+                torch.manual_seed(eval_seed)
+            obs, _ = env.reset(seed=eval_seed)
+            done = False
+            while not done:
+                masks = env.action_masks()
+                action, _ = model.predict(obs, deterministic=deterministic_policy, action_masks=masks)
+                obs, reward, done, _, info = env.step(action)
+            if "hpwl" in info:
+                layout_hash = _layout_hash()
+                hpwls.append(info["hpwl"])
+                qualities.append(info.get("placement_quality"))
+                if "route_score" in info:
+                    route_scores.append(info["route_score"])
+                if "route_bad_tail_score" in info:
+                    route_bad_tails.append(info["route_bad_tail_score"])
+                if "stress_score_v2" in info:
+                    stress_scores.append(info["stress_score_v2"])
+                msg = (
+                    f"{eval_mode} Ep {ep+1}: HPWL={info['hpwl']:.1f}, "
+                    f"quality={info.get('placement_quality', float('nan')):.4f}, hash={layout_hash}"
+                )
+                if "route_score" in info:
+                    msg += f", route_score={info['route_score']:.4f}"
+                if "route_bad_tail_score" in info:
+                    msg += f", bad_tail={info['route_bad_tail_score']:.4f}"
+                if "risk_probe_bad_tail_pred_bounded" in info:
+                    msg += f", risk_pred={info['risk_probe_bad_tail_pred_bounded']:.4f}"
+                if "stress_score_v2" in info:
+                    msg += f", stress_score_v2={info['stress_score_v2']:.4f}"
+                if "stress_high_recall_score_v3hb" in info:
+                    msg += f", high_recall={info['stress_high_recall_score_v3hb']:.4f}, filtered={info.get('stress_high_recall_filtered_v3hb')}"
+                if "stress_probe_error" in info:
+                    msg += f", stress_probe_error={info['stress_probe_error']}"
+                print(msg)
+                eval_rows.append(
+                    {
+                    "eval_mode": eval_mode,
+                    "policy_deterministic": bool(deterministic_policy),
+                    "eval_seed": eval_seed,
+                    "layout_hash": layout_hash,
                     "episode": ep + 1,
                     "hpwl": info.get("hpwl", ""),
                     "hpwl_mode": info.get("hpwl_mode", ""),
@@ -1699,12 +1797,12 @@ def evaluate(args):
                     "stress_reward_adjustment": info.get("stress_reward_adjustment", ""),
                     "stress_high_recall_reward_adjustment": info.get("stress_high_recall_reward_adjustment", ""),
                     "stress_probe_error": info.get("stress_probe_error", ""),
-                }
-            )
+                    }
+                )
 
     if hpwls:
-        print(f"\nMean HPWL: {np.mean(hpwls):.1f} +/- {np.std(hpwls):.1f}")
-        print(f"Best HPWL: {np.min(hpwls):.1f}")
+        print(f"\nOverall Mean HPWL: {np.mean(hpwls):.1f} +/- {np.std(hpwls):.1f}")
+        print(f"Overall Best HPWL: {np.min(hpwls):.1f}")
         valid_qualities = [value for value in qualities if value is not None]
         if valid_qualities:
             print(f"Mean placement_quality: {np.mean(valid_qualities):.4f} +/- {np.std(valid_qualities):.4f}")
@@ -1718,6 +1816,21 @@ def evaluate(args):
             print(f"Mean stress_score_v2: {np.mean(stress_scores):.4f} +/- {np.std(stress_scores):.4f}")
             if len(stress_scores) >= 2 and np.std(hpwls) > 0 and np.std(stress_scores) > 0:
                 print(f"HPWL/stress_score_v2 corr: {np.corrcoef(hpwls[-len(stress_scores):], stress_scores)[0, 1]:.4f}")
+        for eval_mode in sorted({str(row.get("eval_mode", "")) for row in eval_rows}):
+            rows = [row for row in eval_rows if row.get("eval_mode") == eval_mode]
+            mode_hpwls = [float(row["hpwl"]) for row in rows if row.get("hpwl") not in ("", None)]
+            mode_routes = [float(row["route_score"]) for row in rows if row.get("route_score") not in ("", None)]
+            mode_tails = [float(row["route_bad_tail_score"]) for row in rows if row.get("route_bad_tail_score") not in ("", None)]
+            hashes = {row.get("layout_hash", "") for row in rows if row.get("layout_hash", "")}
+            if mode_hpwls:
+                print(
+                    f"[{eval_mode}] episodes={len(mode_hpwls)}, unique_layouts={len(hashes)}, "
+                    f"mean_hpwl={np.mean(mode_hpwls):.1f}, best_hpwl={np.min(mode_hpwls):.1f}"
+                )
+            if mode_routes:
+                print(f"[{eval_mode}] mean_route_score={np.mean(mode_routes):.4f}")
+            if mode_tails:
+                print(f"[{eval_mode}] mean_bad_tail_score={np.mean(mode_tails):.4f}")
         if args.eval_out:
             out_path = Path(args.eval_out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1725,6 +1838,10 @@ def evaluate(args):
                 writer = csv.DictWriter(
                     f,
                     fieldnames=[
+                        "eval_mode",
+                        "policy_deterministic",
+                        "eval_seed",
+                        "layout_hash",
                         "episode",
                         "hpwl",
                         "hpwl_mode",
@@ -1889,6 +2006,8 @@ if __name__ == "__main__":
     e.add_argument("--model-path", type=str, required=True)
     e.add_argument("--grid-size", type=int, default=40)
     e.add_argument("--n-eval", type=int, default=10)
+    e.add_argument("--eval-mode", type=str, default="both", choices=["deterministic", "stochastic", "both"], help="Run one deterministic rollout, stochastic rollouts, or both.")
+    e.add_argument("--eval-seed-base", type=int, default=10000, help="Base seed for eval rollouts and stochastic action sampling.")
     e.add_argument("--device", type=str, default=None, help="cpu or cuda")
     e.add_argument("--enable-stress-probe", action="store_true", help="Log stress_score_v2 at episode end without changing reward.")
     e.add_argument("--stress-probe-bundle", type=str, default="", help="Stress surrogate model/bundle directory for logging probe.")

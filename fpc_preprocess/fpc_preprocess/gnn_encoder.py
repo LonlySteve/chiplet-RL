@@ -225,17 +225,22 @@ class PhysicalHeteroGNNEncoder(nn.Module):
             batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
         return torch.cat([global_mean_pool(x, batch), global_max_pool(x, batch)], dim=1)
 
-    def encode(self, data) -> torch.Tensor:
-        x_dict = {}
-        for node_type in self.NODE_TYPES:
-            if node_type not in data.node_types:
-                continue
-            x = data[node_type].x.float()
-            x_dict[node_type] = F.relu(self.proj[node_type](x))
-
+    def encode_dict(
+        self,
+        x_dict: dict[str, torch.Tensor],
+        edge_index_dict: dict[tuple[str, str, str], torch.Tensor],
+        batch_dict: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Encode pre-built hetero graph dictionaries without constructing HeteroData."""
+        batch_dict = batch_dict or {}
+        x_dict = {
+            node_type: F.relu(self.proj[node_type](x.float()))
+            for node_type, x in x_dict.items()
+            if node_type in self.NODE_TYPES
+        }
         edge_index_dict = {
             edge_type: edge_index
-            for edge_type, edge_index in data.edge_index_dict.items()
+            for edge_type, edge_index in edge_index_dict.items()
             if edge_type in self.EDGE_TYPES and edge_index.numel() > 0
         }
         for conv in self.convs:
@@ -254,8 +259,7 @@ class PhysicalHeteroGNNEncoder(nn.Module):
         for node_type in self.pool_node_types:
             if node_type not in x_dict:
                 continue
-            batch = getattr(data[node_type], "batch", None)
-            pooled_part = self._pool_type(x_dict[node_type], batch)
+            pooled_part = self._pool_type(x_dict[node_type], batch_dict.get(node_type))
             if batch_size is None:
                 batch_size = pooled_part.shape[0]
             pooled.append(pooled_part)
@@ -273,6 +277,25 @@ class PhysicalHeteroGNNEncoder(nn.Module):
             else:
                 raise ValueError("Inconsistent hetero batch sizes across node types.")
         return torch.cat(normalized, dim=1)
+
+    def encode(self, data) -> torch.Tensor:
+        x_dict = {}
+        for node_type in self.NODE_TYPES:
+            if node_type not in data.node_types:
+                continue
+            x = data[node_type].x.float()
+            x_dict[node_type] = x
+
+        edge_index_dict = {
+            edge_type: edge_index
+            for edge_type, edge_index in data.edge_index_dict.items()
+            if edge_type in self.EDGE_TYPES and edge_index.numel() > 0
+        }
+        batch_dict = {
+            node_type: getattr(data[node_type], "batch", None)
+            for node_type in x_dict
+        }
+        return self.encode_dict(x_dict, edge_index_dict, batch_dict)
 
     def forward(self, data) -> torch.Tensor:
         return self.encode(data)
